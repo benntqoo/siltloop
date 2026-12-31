@@ -1,0 +1,138 @@
+---
+name: prepush-ci-analogue
+description: 触发：CI 模拟、push 前验证、审查要重跑 CI、复审／修复复核、skipped 计数、Ubuntu 腿、Node 22、守卫测试有没有洞、变异、提交历史里有没有残留、历史重写后核树等价。siltloop 的提交未 push 而要拿「GitHub CI 会不会绿」的证据，或要复审一笔修复提交时用：仓库外临时克隆里本地复现 ci.yml 三格矩阵（Windows + Node 24/22、WSL Ubuntu + Node 22），暴露跳过的测试、做变异、验证 tarball 安装态，复审时探守卫范围、沙箱走迁移路径、逐提交扫历史。
+when_to_use: 审查或实现需要「双平台 CI 全绿」的退出门槛证据而 workflow run 还不存在（提交未 push）时；或复审修复提交、要验证「修好了且没引入新问题」时。
+metadata:
+  author: agent
+  version: 1.3.0
+---
+
+# push 前的 CI 本地模拟
+
+提交没 push 就没有 workflow run。门槛却往往写着「Ubuntu + Windows CI 全绿」。做法不是读 `ci.yml` 点头，而是在仓库外把它真的跑一遍，并专门看**哪些测试没跑**。
+
+## 1. 先克隆到仓库外，别在原工作树跑
+
+本机 `core.autocrlf=true`，而 `.gitattributes` 是 `* text=auto eol=lf`。旧工作树会混着 CRLF（M0 时 51 档是 CRLF），CI 与使用者拿到的是纯 LF —— 字节不同，哈希与包体积都不同（同一提交 `npm pack`：170.8 kB 对 169.6 kB）。
+
+```bash
+git clone "file:///<本仓绝对路径>" "$TMP/fresh"
+git -C "$TMP/fresh" ls-files --eol | awk '{print $1,$2}' | sort | uniq -c   # 期望只有 i/lf w/lf
+```
+
+## 2. 三格矩阵怎么凑齐
+
+| CI 格 | 本地替代 | 备注 |
+|---|---|---|
+| `windows-latest` + Node 24 | 本机 node | |
+| `windows-latest` + Node 22 | 官方 win-x64 zip → 校验 `SHASUMS256.txt` → 解压到独立目录 → `PATH=<目录>:$PATH` | 取 `https://nodejs.org/dist/latest-v22.x/`。**目录必须是 POSIX 路径**（`cygpath -u`）：给「盘符加正斜线」那种 Windows 样式路径会被静默忽略，这一格会悄悄落回原来的 node。每格开头断言 `node -v`，不是 22 就中止 |
+| `ubuntu-latest` + Node 22 | WSL Ubuntu 里克隆到 ext4（`/tmp`），`HOME` 指向隔离目录 | WSL 默认没有 node，同样下载 linux-x64 tar.xz 并 `sha256sum -c` |
+
+环境变量照 CI 设：`PLUGIN_TELEMETRY=off CI=1`。每一步按 `ci.yml` 里该步骤的 **run 块原文**执行；语法步骤要用 `bash --noprofile --norc -eo pipefail -c "<原文>"` —— 这是 GitHub 对 `shell: bash` 的实际调用方式，少了 `-e` 就算 `node --check` 失败也不红。
+
+run 块别手抄：多行块按步骤名从 `ci.yml` 抽出来存成脚本再跑（抽取命令写在脚本文件里，别写在命令文本里）。在 node 里调 npm 必须走 shell 字符串（`execSync("npm pack --dry-run --json")`）；`execFileSync("npm", …)` 在 Windows 上 ENOENT，因为 npm 实际是 `npm.cmd`。
+
+两格 Windows 共用同一个克隆，必须**先后**跑；WSL 用自己的克隆，可以并行。变异会弄脏克隆，永远排在最后。
+
+## 3. 基线（2026-12-31，仅作比对用，改了测试就重测）
+
+修复轮结束时是 `8a30ab0`；未推送历史重写后，**同一棵树**的提交是 `875dbee`（2026-12-31 19:08–19:14 +0800 在它上面复测，数字相同；LF 克隆 91 档）：
+
+| 步骤 | Windows Node 24.15.0 | Windows Node 22.24.0 | WSL Ubuntu Node 22.24.0 |
+|---|---|---|---|
+| 语法（55 档） | exit 0 | exit 0 | exit 0 |
+| `node --test tests/*.test.mjs` | 151 / 151 / skipped 0 | 151 / 151 / 0 | 151 / 150 / **1**（PowerShell） |
+| `entrypoints.test.sh` | PASS=79 FAIL=0 | PASS=79 FAIL=0 | PASS=79 FAIL=0 |
+| `check-md-links`（默认集） | 19 条可达（23 档） | 同左 | 同左 |
+| tarball 对账 | 61 档 / 172,308 bytes | 同左 | 61 档 / 172,312 bytes |
+
+历史数字（同一行依次是 M0 `16bcf11` → `cb40f1d`）：测试 135 → 138 → 151；连结 9 → 18 → 19；WSL 跳过 8 → 1 → 1。重写前的旧哈希（`d083722`、`dd81a12` 等）不在 `main` 上，只存在于本机 reflog，别再引用。
+
+## 4. 看跳过，不只看绿
+
+Windows 上把家目录指空再跑单个测试档，看到的就是全新 runner 的样子：
+
+```bash
+USERPROFILE="$(cygpath -w "$TMP/empty-home")" HOME="$TMP/empty-home" node --test tests/entrypoints.test.mjs
+```
+
+M0 时 `tests/entrypoints.test.mjs` 的 7 条跨侧 Python 用例只认**家目录里已安装**的 doc-protocol，CI 上恒跳过；`cb40f1d`（重写前为 `dd81a12`）改指随包的 `skills/doc-protocol/assets/check-doc-budget.py` 后，空家目录下 28/28、0 skipped。Ubuntu 另有 1 条 PowerShell 用例按平台跳过。
+
+## 5. 变异检查：测试咬不咬得住
+
+在临时克隆里故意改坏一处，看套件变不变红，再 `git checkout -- . && git clean -fdq` 还原。改动一律用 Write 落地的小脚本做（`mutate.mjs <档> replace|append|write`），别在命令文本里写 `sed`/`>>`。
+
+**每个变异先断言两件事**：锚点找得到（`mutate.mjs` 找不到会 exit 2）、档案真的变了（`git diff --quiet -- <档>`）。少了这两步，锚点失配的变异会原样跑出绿色，读起来像「守得住」。脚本里调它写 `node "$T/mutate.mjs"`，别把 `node` 拼进变量再 `node $M`。
+
+每条新测试配一个变异，另配一个**必须保持绿的对照组**（例如「同一句放进被排除的目录」）。`875dbee`（重写前为 `8a30ab0`，同一棵树）上的结果：
+
+- 锁档名：默认名或名称表任一条改掉 → `installer-core.test.mjs` 红。
+- 随包的 `check-doc-budget.py` 弄成语法错误 → `entrypoints.test.mjs` 28 测 7 败。
+- 迁移提示两种文案各改字、doctor 改回 `warnings: 0`、`diff` 的提示换掉 → 对应 e2e 测试红。
+- 文件守卫：植入 `siltloop install --only nope`、或换成未知子命令 → 红；同一句放 `docs/review/` → 绿（对照组）。
+- `docs/` 下断链 → 连结检查 exit 1。
+- tarball：范围内多一个未追踪档、删掉 NOTICE → exit 1；范围外多一个档 → exit 0（对照组）。
+- 扫描器忽略 `before` / `after` → 各红 2 条；守卫清单清空 → 红（自检）。
+- 已知组件来源清空 → e2e 红 3 条、文件守卫红；追踪档函数跳过 `docs/` → 守卫红。
+
+## 6. 复审一笔修复时
+
+- **前次审查给的修复方向是线索，不是答案。** 修复方向里的指令、修法自己先跑一遍再引用：M0 复审时，前次建议的 CI 指令漏了 `docs/`，前次要求的守卫测试把禁用词写进了公开仓 —— 两条都是照做才出问题，报告里要明写「前次更正」。
+- **每条新测试配一个变异。** 新测试通过不等于有鉴别力；把它守的东西改坏，看它红不红。
+- **守卫类测试探三种位置。** 把禁用词分别放进「应该扫的路径」「被略过的路径」「未追踪的文件」，看三种结果 —— 前者该红，后者说明它扫的是工作树而不是追踪档。
+- **守卫是杂凑清单时（`1e0dc32` 起，重写前为 `b83a46a`），明文只放仓外。** 探针脚本从暂存目录的明文清单读词，植入后跑守卫，只打印计数与词的序号。三个细节：runner 会在堆栈里印出克隆的绝对路径（本身含私有标识），做泄漏检查前先剥掉绝对路径；路径探针会连带命中整词的帐号名，预期里要写上；仓内验不了 digest 对不对（格式合法的错值照样全绿），所以**改清单后必须跑明文探针**。
+- **digest 要对「独立来源」的明文验，并量一下短词要多久能反推。** 明文别从守卫或旧提交里取，从迁移计划、来源仓 LICENSE、git 作者栏各自导出再算 SHA-256 比对，长度与边界旗标一并核。未加盐的 SHA-256 对短词没有保护力：3 字母 0.0 秒、5 字母 7.9 秒就能还原唯一前像（单核 Node 1.50 MH/s），路径类只差末尾那个短名。给「只存杂凑」这种修复方向时必须把这个取舍讲明，留给 Owner 定（接受，或改 HMAC、密钥走环境变量）。
+- **覆盖类改动（CI 指令换了参数）做前后对比。** 在退出范围的地方放一条会红的东西，新旧指令各跑一次比退出码。带明确目标的命令会整个取代默认集。
+- **迁移／交接类改动走沙箱。** 旧工具克隆到临时目录，隔离家目录把文档步骤逐步走完，每步之后记录磁盘上留下什么（旧工具 `uninstall` 会留下一个空的旧锁档，文档没写要删）。**沙箱脚本会把文档的旧写法写死**：文档改了步骤就同步改脚本、重走一遍（有一轮是沙箱抓到「手动路径漏删插件目录 → exit 3」，才发现文档又少写一步）。
+- **文档里的每条命令都实跑。** `--only <组件>` 可能根本不是 adapter 的已知组件，照做直接 exit 2。把 `USERPROFILE`／`HOME` 指向隔离目录，README 的指令就能逐字跑，不必给每条加 `--home`；跑完列出隔离家目录里还剩什么。
+- **自己的预期被实测推翻时照实记。** 有一轮预期「只略过 `docs/review/` 时内建断言察觉不到」，实测是红的 —— 因为 `docs/` 底下当时只有 `review/`。带条件的弱点就写成带条件的建议，别写成现状缺陷。
+- **历史也要扫，别只看 HEAD。** 守卫只扫追踪档，拦不住未推送提交里的旧版本。逐提交扫每棵树的全部 blob 与提交说明，再确认哪些提交已在远端（`git merge-base --is-ancestor <提交> origin/main`）—— 未推送的改写不用 force push，推送了就收不回来。
+- **自写的扫描器先跑对照组，再采信它的 0。** 对已知有问题的旧历史先跑一遍，看得到已知命中才算数。有一轮把大写偏移写成 `+0x32`（应为 `+0x20`），旧历史也报 0 —— 没有对照组就是一份很漂亮的假绿。最好两套方法（仓内扫描器 + 自写字面扫描）各跑一次互证。
+- **复审历史重写时核五件事。** ① 新旧提交逐对比树哈希（`git rev-parse <提交>^{tree}`），最终树相同比「diff 为空」强；改过树的只有该改的那几笔，差异逐对看得见。② 作者、提交者、时间戳、主旨 12/12 相同，说明本文只多该多的（如 `Origin:` 行）。③ 新做一个 `file://` 克隆，旧提交与旧守卫 blob 应当一个都不在 —— 那才是 push 会发布的范围。④ 旧对象只剩 reflog 与 `ORIG_HEAD` 可达；提醒 Owner push 之后清，期间别在旧提交上建分支。⑤ 检出每笔改过树的中间提交跑当时的套件（`git bisect` 才走得下去）。
+- **实作者的数字逐项重现**（测试数、连结数、tarball 档数与 bytes），对得上才记 ✅。
+- **实现完再派两轴审一轮**（standards + spec 并行）：重复来源、死代码、缺自检这类问题，实作者自己看不出来。两轴的每条意见都要有处置（改了／查证无误／移交 Owner）。
+- **报告写完先自扫再 commit**：复用守卫的型样，再加整词人名、盘符绝对路径；只打印计数与行号，不打印命中内容。
+
+## 7. tarball 安装态
+
+源码树能跑不等于包能跑。真打包，装进一次性 prefix（不碰全局），从无关目录执行：
+
+```bash
+npm pack --pack-destination "$TMP/pack" --json
+npm install -g --prefix "$TMP/npm-global" --no-audit --no-fund "$TMP/pack/siltloop-<版本>.tgz"
+( cd "$TMP" && bash "$TMP/npm-global/siltloop" list )
+```
+
+跨平台别比 tgz 的 bytes，比**内容指纹**：对 `npm pack --dry-run --json` 每个条目的 `path + integrity + size` 排序后算 sha256，各平台跑一次比哈希。tgz 的 bytes 会因档案权限位（tar 头）与 zlib 而差几个字节，内容其实相同。
+
+## 8. 踩过的坑
+
+- **Git Bash 的 `cut -c` 会把中文截成半个字符**，整段输出随即乱码；要截断就不截，或用 Read 工具读文件。node 的中文输出经管道再 `cut`/`tr` 也会乱码（控制台代码页）：要读中文就落到日志档再用 Read 读，或只打印 ASCII 摘要。
+- **只读命令也会被安全钩子拦**：命令文本里同时出现源码路径和 `>`、`sed 's/x/y/'`、或「`*.mjs` 通配 + 循环 + 重定向」，都会被判成「Bash 写源码」。读比对用 Read；语法检查交给从 `ci.yml` 抽 run 块的脚本；去 `git grep` 的提交前缀用 `cut -d: -f2-`，别用 `sed`。
+- **Bash heredoc 落地 `.sh` / `.mjs` 会被拦**：脚本一律用 Write 工具写到临时目录再执行。
+- **`wsl.exe -- bash -lc '<长命令>'` 的引号会中途被拆坏**（变量变成乱码、文件落到当前目录）。改为 Write 一份脚本再执行，且要同时设 `MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'` —— 只传路径的话 Git Bash 会把 `/mnt/c/…` 改写成 `<Git 安装目录>/mnt/c/…`，WSL 报找不到文件。`/mnt/c` 路径别用 sed 换：`W=$(cygpath -m "$TMP")`，再写 `"/mnt/c${W#C:}/x.sh"`。
+- **WSL 里 PATH 尾端挂着 Windows 的 node/npm**（interop）：不把 Linux node 的 `bin` 放到 PATH 最前面，`npm` 会落到 Windows 那份。
+- **GNU tar 把 `C:` 开头的路径当远程主机**（`Cannot connect to C: resolve failed`）：加 `--force-local`，或传 MSYS 路径。
+- **`grep -cE '-----BEGIN|…'` 会报 unknown option**：型样以 `-` 开头被当成选项，要写 `-e '<型样>'`。
+- **`gh` 不一定装了**：公开仓改用 `curl -s https://api.github.com/repos/<owner>/<repo>/actions/runs?per_page=1` 取 `total_count`，`/repos/<owner>/<repo>` 取 `visibility` 与 `pushed_at`。
+- **`npm pack --dry-run --json` 在 Windows 打出的条目 mode 是 0644**：bin 的可执行位看 git（`git ls-files -s`）与安装后的档，别看 tar 列表。
+- **清理含 junction 的临时目录不要 `rm -rf`**：junction 可能指向真实仓库。先用 `lstatSync` 逐个列出 `readlinkSync` 的目标并确认都在临时目录内，再用 `node -e "require('fs').rmSync(...,{recursive:true,force:true})"`。
+- **沙箱里要复现旧安装态时，把来源仓也克隆到临时目录**，让 junction 指向临时副本而不是真仓。重走沙箱前先清掉上一轮的家目录。
+- **`npm link` 会留在全局**（Windows 在 `~/AppData/Roaming/npm`）。验证前先 `npm ls -g --depth=0`，有现成链接就复用，不要重复创建；每笔提交后用只读命令（`list`/`diff`/`doctor`）对着真实家目录再跑一遍。
+- **Edit 的 `old_string` 凭记忆打会「not found」**：上下文压缩恢复后，先 Read 那一段再改。同一批里对同一文件的多个 Edit 有一个失败时，其余照常落地，文件会停在半改状态 —— 改完立刻跑该文件的测试。
+- **提交信息用 `-F <文件>` 时，标题与正文之间必须空一行**，否则 git 把正文前几行并进标题。提交后看一眼 `%s`；未 push 时用 `git commit --amend -F` 补救。
+- **`git stash` 不带走未追踪的新文件**，`pop` 后原本暂存的删除会变成未暂存。拿它比对前后版本可以，之后要重新 `git add`。
+- **`git rev-parse --short A B` 报 `Needed a single revision`**：一次只传一个版本。
+- **Mimosa 的提交前扫描可能拿不到完整结论**（钩子会列缺失项）：报告只陈述型样扫描的事实，不宣称项目安全。
+- **Write 工具在本机落地的是 CRLF**：Git Bash 容忍，所以本机的 `.sh` 看不出问题；WSL 的真 bash 会炸。进 WSL 的脚本先用 node 转成 LF（`s.replace(/\r\n/g,"\n")`），`grep -c $'\r'` 确认为 0 再跑。
+- **`spawnSync` 不给 `encoding` 时 `stdout` 是 Buffer**（`.trim()` 直接炸）；读输出一律写 `encoding: "utf8"`。
+- **`String.prototype.matchAll` 的正则必须带 `g`**，传空 flags 会炸。
+- **筛 `node --test` 的摘要别只认 TAP 的 `# tests`**：直跑时是 spec 报告器的 `ℹ tests`，正则写 `(?:#|ℹ) tests (\d+)`，否则什么都筛不到、看起来像没跑。
+- **`wsl.exe -l -v` 不会唤醒发行版，`wsl.exe -d Ubuntu -- ls` 会**：查 WSL 里的残留要在 terminate 之前做，或查完再 terminate 一次。
+- **有先后依赖的工具调用别放同一批**：Read 抢在 Bash 写档之前执行，报「文件不存在」。
+- **对差异行做 redact 前先确认键名**：有一轮按 `authorName` 去 mask，JSON 里其实是 `name`，私有标识原样印进了输出（没进仓，但白冒一次险）。更稳的是只看 `--stat`；要看内容就先把所有字面量整体 mask（`s/"[^"]*"/"<str>"/g`），除非确认要保留的那类是纯哈希。
+- **公开仓里引用的提交哈希会随历史重写过期**：重写后把 skill、报告模板里的旧哈希换成新的，旧哈希只留在本机 reflog。
+
+## 9. 收尾
+
+删临时目录（含明文清单与探针脚本；先列出符号链接与 junction 的目标，全部落在临时目录内才删）；启动过 WSL 的话先删掉 WSL 里的克隆，再 `wsl.exe --terminate Ubuntu` 还原原状，并用 `wsl.exe -l -v` 确认回到开工前的状态；对两个仓库各跑一次 `git status --short` 确认与开工时一致。
