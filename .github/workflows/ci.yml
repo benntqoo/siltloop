@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: "22"
+          - os: windows-latest
+            node: "22"
+          - os: windows-latest
+            node: "24"
+    runs-on: ${{ matrix.os }}
+    env:
+      PLUGIN_TELEMETRY: "off"
+      CI: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Syntax check all .mjs/.js files
+        shell: bash
+        run: |
+          find bin src plugins scripts tests \( -name "*.mjs" -o -name "*.js" \) -print0 | while IFS= read -r -d '' f; do
+            node --check "$f"
+          done
+      - name: Unit, adapter, and E2E tests
+        run: node --test tests/*.test.mjs
+      - name: Regression suite (project-guardrails entrypoints)
+        if: runner.os == 'Linux'
+        run: bash plugins/project-guardrails/test/entrypoints.test.sh
+      - name: Markdown links check
+        run: node scripts/check-md-links.mjs .
+      - name: Verify npm package tarball
+        run: npm pack --dry-run

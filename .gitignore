@@ -1,0 +1,16 @@
+node_modules/
+package-lock.json
+__pycache__/
+*.pyc
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+.hook-state/
+.workbuddy/
+.agents/.siltloop-lock.json
+.agents/memory/inbox/
+.agents/memory/candidates.jsonl
+.agents/memory/state.json
+.agents/memory/.viewer.html
+.agents/memory/.MEMORY.md.bak

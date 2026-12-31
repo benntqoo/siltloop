@@ -1,0 +1,16 @@
+{
+  "name": "skill-forge",
+  "version": "1.2.3",
+  "description": "Auto-distill reusable skills after multi-step tasks, and keep the skill library fresh and within budget.",
+  "author": {
+    "name": "siltloop contributors"
+  },
+  "license": "MIT",
+  "keywords": [
+    "skill",
+    "memory",
+    "workflow",
+    "self-improvement"
+  ],
+  "commands": "commands"
+}
