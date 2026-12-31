@@ -3,11 +3,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createDirLink, isLink, removeLinkOnly } from "../src/core/fs-ops.mjs";
-import { legacyLockPath } from "../src/core/lockfile.mjs";
 import { runCli } from "../src/cli.mjs";
 
 const REAL_REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -267,35 +266,45 @@ test("R1 copy 模式＋R6 CLI 錯誤碼＋R7 project scope doctor D2", () => {
   assert.doesNotMatch(skillText, /\.gemini/);
 });
 
-test("S4 舊鎖檔偵測遷移提示 ＋ G6 跨 cwd 呼叫 bin/siltloop.mjs", () => {
-  const scratch = tmp("inst-e2e-s4g6-");
+/** 隔離家目錄：home/.agents/ 已建好，路徑一次算齊；cwd 用 scratch（與倉庫無關），HOME／USERPROFILE 也指過去。 */
+function isolatedHome(prefix) {
+  const scratch = tmp(prefix);
   const fakeHome = join(scratch, "home");
-  const fakeConfig = join(fakeHome, ".gemini", "config");
-  const agentsDir = join(fakeHome, ".agents");
-  const newLock = join(agentsDir, ".siltloop-lock.json");
-  const oldLock = join(agentsDir, ".zcode-harness-lock.json");
-  mkdirSync(join(fakeConfig, "plugins", "memory-loop"), { recursive: true });
-  mkdirSync(agentsDir, { recursive: true });
-  writeFileSync(oldLock, JSON.stringify({ schemaVersion: 1, entries: [] }), "utf-8");
+  mkdirSync(join(fakeHome, ".agents"), { recursive: true });
+  return {
+    scratch,
+    fakeHome,
+    env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, PLUGIN_TELEMETRY: "off" },
+    newLock: join(fakeHome, ".agents", ".siltloop-lock.json"),
+    // 遷移前的 user scope 鎖檔名，逐字寫死：偵測要抓得到名稱表被改錯。
+    oldLock: join(fakeHome, ".agents", ".zcode-harness-lock.json"),
+  };
+}
 
-  const isolatedEnv = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, PLUGIN_TELEMETRY: "off" };
-  // 跨 cwd 執行 bin/siltloop.mjs list（cwd 設為與倉庫無關的 scratch）
-  const rList = spawnSync(process.execPath, [HARNESS_CLI, "list", "--home", fakeHome, "--config-root", fakeConfig, "--json"], {
-    cwd: scratch,
-    env: isolatedEnv,
-    encoding: "utf-8",
-  });
+/** 放一個空的舊版鎖檔，模擬「舊 harness uninstall 過、殘留未清」的狀態。 */
+const addLegacyLock = (h) => writeFileSync(h.oldLock, JSON.stringify({ schemaVersion: 1, entries: [] }), "utf-8");
+
+/** 以 bin/siltloop.mjs 為入口、帶 --json 跑一個子命令。 */
+function runBin(args, cwd, env) {
+  return spawnSync(process.execPath, [HARNESS_CLI, ...args, "--json"], { cwd, env, encoding: "utf-8" });
+}
+
+test("S4 舊鎖檔偵測遷移提示 ＋ G6 跨 cwd 呼叫 bin/siltloop.mjs", () => {
+  const h = isolatedHome("inst-e2e-s4g6-");
+  const fakeConfig = join(h.fakeHome, ".gemini", "config");
+  mkdirSync(join(fakeConfig, "plugins", "memory-loop"), { recursive: true });
+  addLegacyLock(h);
+  const scope = ["--home", h.fakeHome, "--config-root", fakeConfig, "--lock", h.newLock];
+
+  // G6：跨 cwd 執行 bin/siltloop.mjs list（cwd 設為與倉庫無關的 scratch）
+  const rList = runBin(["list", "--home", h.fakeHome, "--config-root", fakeConfig], h.scratch, h.env);
   assert.equal(rList.status, 0, rList.stderr);
   const listJson = JSON.parse(rList.stdout);
   assert.equal(listJson.harnesses[0].id, "antigravity");
   assert.equal(listJson.harnesses[0].installed, true);
 
   // S4：doctor 偵測到舊鎖檔時必輸出遷移 WARN（不靜默空轉）
-  const rDoc = spawnSync(
-    process.execPath,
-    [HARNESS_CLI, "doctor", "--harness", "antigravity", "--home", fakeHome, "--config-root", fakeConfig, "--lock", newLock, "--json"],
-    { cwd: scratch, env: isolatedEnv, encoding: "utf-8" },
-  );
+  const rDoc = runBin(["doctor", "--harness", "antigravity", ...scope], h.scratch, h.env);
   assert.equal(rDoc.status, 0, rDoc.stderr);
   const docJson = JSON.parse(rDoc.stdout);
   assert.ok(
@@ -304,29 +313,17 @@ test("S4 舊鎖檔偵測遷移提示 ＋ G6 跨 cwd 呼叫 bin/siltloop.mjs", ()
   );
 
   // S4：install 撞到既有無鎖檔目錄且有舊鎖檔時，exit 3 訊息含遷移指引
-  const rConf = spawnSync(
-    process.execPath,
-    [HARNESS_CLI, "install", "--harness", "antigravity", "--only", "memory-loop", "--home", fakeHome, "--config-root", fakeConfig, "--lock", newLock, "--json"],
-    { cwd: scratch, env: isolatedEnv, encoding: "utf-8" },
-  );
+  const rConf = runBin(["install", "--harness", "antigravity", "--only", "memory-loop", ...scope], h.scratch, h.env);
   assert.equal(rConf.status, 3);
   assert.match(JSON.parse(rConf.stdout).error, /舊版 harness 鎖檔/);
 });
 
-/** 以 bin/siltloop.mjs 為入口、帶 --json 跑一個子命令；cwd 與環境由呼叫端隔離。 */
-function runBin(args, cwd, env) {
-  return spawnSync(process.execPath, [HARNESS_CLI, ...args, "--json"], { cwd, env, encoding: "utf-8" });
-}
-
 test("N5 doctor：新鎖檔損毀且留有舊鎖檔時，warnings 仍等於 checks 裡的 WARN 條數", () => {
-  const scratch = tmp("inst-e2e-n5-");
-  const fakeHome = join(scratch, "home");
-  const newLock = join(fakeHome, ".agents", ".siltloop-lock.json");
-  mkdirSync(join(fakeHome, ".agents"), { recursive: true });
-  writeFileSync(legacyLockPath({ scope: "user", homeDir: fakeHome }), JSON.stringify({ schemaVersion: 1, entries: [] }), "utf-8");
-  writeFileSync(newLock, "{ 不是 JSON", "utf-8");
+  const h = isolatedHome("inst-e2e-n5-");
+  addLegacyLock(h);
+  writeFileSync(h.newLock, "{ 不是 JSON", "utf-8");
 
-  const r = runBin(["doctor", "--harness", "antigravity", "--home", fakeHome, "--lock", newLock], scratch, { ...process.env, PLUGIN_TELEMETRY: "off" });
+  const r = runBin(["doctor", "--harness", "antigravity", "--home", h.fakeHome, "--lock", h.newLock], h.scratch, h.env);
   assert.equal(r.status, 1, r.stderr);
   const doc = JSON.parse(r.stdout);
   assert.equal(doc.hardFails, 1);
@@ -335,24 +332,18 @@ test("N5 doctor：新鎖檔損毀且留有舊鎖檔時，warnings 仍等於 chec
 });
 
 test("N9 diff：留有舊版鎖檔時附遷移提示，沒有舊鎖檔則不多說", () => {
-  const scratch = tmp("inst-e2e-n9-");
-  const fakeHome = join(scratch, "home");
-  const newLock = join(fakeHome, ".agents", ".siltloop-lock.json");
-  const env = { ...process.env, PLUGIN_TELEMETRY: "off" };
-  const args = ["diff", "--harness", "antigravity", "--home", fakeHome, "--lock", newLock];
-  mkdirSync(join(fakeHome, ".agents"), { recursive: true });
+  const h = isolatedHome("inst-e2e-n9-");
+  const args = ["diff", "--harness", "antigravity", "--home", h.fakeHome, "--lock", h.newLock];
 
-  const clean = runBin(args, scratch, env);
+  const clean = runBin(args, h.scratch, h.env);
   assert.equal(clean.status, 0, clean.stderr);
   assert.equal("hint" in JSON.parse(clean.stdout), false);
 
-  const oldLock = legacyLockPath({ scope: "user", homeDir: fakeHome });
-  writeFileSync(oldLock, JSON.stringify({ schemaVersion: 1, entries: [] }), "utf-8");
-  const legacy = runBin(args, scratch, env);
+  addLegacyLock(h);
+  const legacy = runBin(args, h.scratch, h.env);
   assert.equal(legacy.status, 0, legacy.stderr);
   const doc = JSON.parse(legacy.stdout);
-  assert.equal(doc.legacyLockfiles.length, 1);
-  assert.equal(basename(doc.legacyLockfiles[0]), basename(oldLock));
+  assert.deepEqual(doc.legacyLockfiles, [h.oldLock]);
   assert.match(doc.hint, /舊版 harness 鎖檔/);
   assert.deepEqual(
     doc.diffs.map((d) => d.state),

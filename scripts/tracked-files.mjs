@@ -1,5 +1,5 @@
-// tests/support/tracked-files.mjs — 取倉內追蹤檔清單（git ls-files）。
-// 守衛類測試一律以追蹤檔為準：未追蹤的本機檔案不算，已追蹤的 docs/review/ 也不能漏。
+// scripts/tracked-files.mjs — 取倉內追蹤檔清單（git ls-files）。
+// 以追蹤檔為準的檢查（tarball 對帳、去識別化守衛、文件聲明守衛）共用這一份：未追蹤的本機檔案不算，已追蹤的 docs/review/ 也不能漏。
 import { execFileSync } from "node:child_process";
 
 export function trackedFiles(repoRoot) {

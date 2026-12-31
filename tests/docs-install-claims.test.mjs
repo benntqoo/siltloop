@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ADAPTERS } from "../src/adapters/index.mjs";
-import { trackedFiles } from "./support/tracked-files.mjs";
+import { knownComponentNames } from "../src/adapters/index.mjs";
+import { trackedFiles } from "../scripts/tracked-files.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -14,8 +14,9 @@ const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const isLivingDoc = (rel) => rel.endsWith(".md") && !rel.startsWith("docs/review/");
 
 test("文件所述的 `--only <組件>` 皆為已知組件", () => {
-  const known = new Set([...ADAPTERS.values()].flatMap((a) => a.knownComponents ?? []));
-  const claim = /siltloop (?:install|update|uninstall|doctor|diff)\b[^`\n|]*?--only ([A-Za-z0-9_-]+)/g;
+  // 已知組件與 CLI 驗證 --only／--exclude 用同一份；子命令不逐一列舉，免得與 CLI 的命令表各長各的。
+  const known = knownComponentNames();
+  const claim = /siltloop [a-z]+\b[^`\n|]*?--only ([A-Za-z0-9_-]+)/g;
   const offenders = [];
   for (const rel of trackedFiles(REPO_ROOT).filter(isLivingDoc)) {
     const text = readFileSync(join(REPO_ROOT, rel), "utf8");

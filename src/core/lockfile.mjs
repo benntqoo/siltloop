@@ -12,19 +12,15 @@ export function defaultLockPath({ scope = "user", homeDir = homedir(), projectRo
     : join(homeDir, ".agents", ".siltloop-lock.json");
 }
 
-// 舊版 zcode-plugin harness 的鎖檔名，依 scope 各一個（遷移偵測與提示都從這張表取）。
+// 舊版 zcode-plugin harness 的鎖檔名，依 scope 各一個（遷移偵測從這張表取）。
 const LEGACY_LOCK_NAMES = { user: ".zcode-harness-lock.json", project: ".harness-lock.json" };
 
-/** 舊版 zcode-plugin harness 鎖檔路徑。 */
-export function legacyLockPath({ scope = "user", homeDir = homedir(), projectRoot = process.cwd() } = {}) {
-  return scope === "project"
-    ? join(projectRoot, ".agents", LEGACY_LOCK_NAMES.project)
-    : join(homeDir, ".agents", LEGACY_LOCK_NAMES.user);
-}
-
-/** 舊版鎖檔仍在時的遷移提示（install／diff 共用）。 */
+/** 舊版鎖檔仍在、組件還由舊 harness 管理時的遷移提示（doctor／install／diff 共用同一句）。 */
 export const LEGACY_LOCK_HINT =
-  "偵測到舊版 harness 鎖檔：這些組件由舊 harness 管理、未登記於 siltloop 鎖檔；請先以舊腳本 uninstall 並刪除殘留的舊鎖檔，再執行 siltloop install";
+  "偵測到舊版 harness 鎖檔：這些組件由舊 harness 管理、未登記於 siltloop 鎖檔；請先以舊腳本 uninstall（或依 README 手動清除它登記的目標）並刪除殘留的舊鎖檔，再執行 siltloop install";
+
+/** 新舊鎖檔並存：遷移已完成，舊鎖檔只剩殘留。 */
+export const LEGACY_RESIDUAL_HINT = "偵測到殘留的舊版 harness 鎖檔，確認遷移完成後可移除";
 
 /**
  * 與 lockPath 同目錄、實際存在於磁碟的舊版鎖檔。

@@ -4,7 +4,7 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ADAPTERS, getAdapters } from "./adapters/index.mjs";
+import { ADAPTERS, getAdapters, knownComponentNames } from "./adapters/index.mjs";
 import { runDoctor } from "./core/doctor.mjs";
 import { LEGACY_LOCK_HINT, defaultLockPath, findLegacyLockfiles } from "./core/lockfile.mjs";
 import { ConflictError, computeDiff, executeActions, executeUninstall } from "./core/planner.mjs";
@@ -92,10 +92,7 @@ export function parseCliArgs(argv) {
 
 function validateComponentNames(adapters, names, flagName) {
   if (!names || names.length === 0) return null;
-  const known = new Set();
-  for (const a of adapters) {
-    for (const c of a.knownComponents ?? []) known.add(c);
-  }
+  const known = knownComponentNames(adapters);
   const unknown = names.filter((n) => !known.has(n));
   if (unknown.length > 0) {
     return `參數 ${flagName} 含未知組件「${unknown.join(", ")}」—— 可選：${[...known].join(", ")}`;

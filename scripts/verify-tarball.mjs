@@ -8,10 +8,11 @@
 
 import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { trackedFiles } from "./tracked-files.mjs";
 
 const sh = (cmd) => execSync(cmd, { encoding: "utf8" }); // npm 在 Windows 上是 npm.cmd，必须走 shell
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
-const tracked = new Set(sh("git ls-files").split("\n").filter(Boolean));
+const tracked = new Set(trackedFiles(process.cwd()));
 
 // npm 永远打包 package.json；files 里的条目若是目录，取其下全部追踪档。
 const expected = new Set(["package.json"]);

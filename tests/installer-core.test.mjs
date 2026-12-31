@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { mergeJsonConfigSafe } from "../src/core/config-merge.mjs";
 import {
@@ -19,7 +19,6 @@ import { hashDirectory, hashFileMap } from "../src/core/hash.mjs";
 import {
   defaultLockPath,
   findLegacyLockfiles,
-  legacyLockPath,
   readLockfile,
   removeEntry,
   upsertEntry,
@@ -219,28 +218,20 @@ test("fs-ops（R3+R10）：atomicWriteFile、backupFile、owned-only 與包含�
   assert.equal(existsSync(join(src, "SKILL.md")), true);
 });
 
-test("G6 defaultLockPath 與 legacyLockPath：user 與 project scope 皆使用 .siltloop-lock.json", () => {
+test("G6 defaultLockPath：user 與 project scope 皆使用 .siltloop-lock.json", () => {
   const userLock = defaultLockPath({ scope: "user", homeDir: "/fake/home", projectRoot: "/fake/proj" });
   const projLock = defaultLockPath({ scope: "project", homeDir: "/fake/home", projectRoot: "/fake/proj" });
   assert.equal(userLock, join("/fake/home", ".agents", ".siltloop-lock.json"));
   assert.equal(projLock, join("/fake/proj", ".agents", ".siltloop-lock.json"));
-  assert.equal(
-    legacyLockPath({ scope: "user", homeDir: "/fake/home", projectRoot: "/fake/proj" }),
-    join("/fake/home", ".agents", ".zcode-harness-lock.json"),
-  );
-  assert.equal(
-    legacyLockPath({ scope: "project", homeDir: "/fake/home", projectRoot: "/fake/proj" }),
-    join("/fake/proj", ".agents", ".harness-lock.json"),
-  );
 });
 
-test("N4 findLegacyLockfiles：回報與 lockPath 同目錄、實際存在的舊版鎖檔", () => {
+test("N4 findLegacyLockfiles：回報與 lockPath 同目錄、實際存在的舊版鎖檔（名稱照遷移前的兩個舊名逐字認）", () => {
   const dir = tmp("inst-core-legacy-");
   const lockPath = join(dir, ".siltloop-lock.json");
+  const userLegacy = join(dir, ".zcode-harness-lock.json");
+  const projectLegacy = join(dir, ".harness-lock.json");
   assert.deepEqual(findLegacyLockfiles(lockPath), []);
 
-  const userLegacy = join(dir, basename(legacyLockPath({ scope: "user", homeDir: dir })));
-  const projectLegacy = join(dir, basename(legacyLockPath({ scope: "project", projectRoot: dir })));
   writeFileSync(userLegacy, "{}", "utf-8");
   assert.deepEqual(findLegacyLockfiles(lockPath), [userLegacy]);
   writeFileSync(projectLegacy, "{}", "utf-8");

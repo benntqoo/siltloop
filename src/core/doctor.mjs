@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { isLink, resolveInsideBase, resolveLinkTarget } from "./fs-ops.mjs";
 import { hashDirectory } from "./hash.mjs";
-import { findLegacyLockfiles, readLockfile } from "./lockfile.mjs";
+import { LEGACY_LOCK_HINT, LEGACY_RESIDUAL_HINT, findLegacyLockfiles, readLockfile } from "./lockfile.mjs";
 
 const samePath = (a, b) =>
   process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
@@ -22,14 +22,7 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
   const loaded = readLockfile(lockPath, repoRoot);
   if (!loaded.exists) {
     push("D1", "WARN", lockPath, "尚未建立鎖檔（尚未執行過 install）");
-    for (const lp of legacyFiles) {
-      push(
-        "D1",
-        "WARN",
-        lp,
-        "偵測到舊版 harness 鎖檔：請先以舊腳本 uninstall（並移除改名前的舊技能連結）後，再執行 siltloop install，避免重複連結與衝突",
-      );
-    }
+    for (const lp of legacyFiles) push("D1", "WARN", lp, LEGACY_LOCK_HINT);
     return {
       ok: true,
       hardFails: 0,
@@ -37,16 +30,13 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
       checks,
       ...(fixDryRun
         ? {
-            fixSuggestions: [
-              ...(legacyFiles.length ? ["# 先清理舊版鎖檔與改名前的舊技能連結，再執行："] : []),
-              `siltloop install --harness ${harness ?? "antigravity"}`,
-            ],
+            fixSuggestions: [...(legacyFiles.length ? ["# 先完成上面舊版鎖檔的遷移提示，再執行："] : []), `siltloop install --harness ${harness ?? "antigravity"}`],
           }
         : {}),
     };
   }
   for (const lp of legacyFiles) {
-    push("D1", "WARN", lp, "偵測到殘留的舊版 harness 鎖檔，確認遷移完成後可移除");
+    push("D1", "WARN", lp, LEGACY_RESIDUAL_HINT);
   }
   if (loaded.error) {
     push("D1", "FAIL", lockPath, loaded.error);
