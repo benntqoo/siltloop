@@ -14,3 +14,4 @@ Thumbs.db
 .agents/memory/state.json
 .agents/memory/.viewer.html
 .agents/memory/.MEMORY.md.bak
+.codegraph/
