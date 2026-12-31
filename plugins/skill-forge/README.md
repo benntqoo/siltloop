@@ -63,18 +63,9 @@
 
 ## 安装
 
-使用 `siltloop` CLI 安装与更新（详见根 [README](../../README.md)）：
+**`siltloop` 目前还不能安装本插件。** 现有的唯一 adapter（Antigravity）只提供 `memory-loop` 与 `cross-review` 两个组件（`siltloop list` 可查）；`skill-forge` 的适配排在 M2，见根 [README](../../README.md)「Components」。下面各节讲的是插件装好之后的行为，安装与回滚步骤等 M2 接入时再补。
 
-```bash
-# 本地链接或使用 npx siltloop
-siltloop list
-siltloop install --harness <target> --only skill-forge
-siltloop doctor --harness <target>
-```
-
-安装完成后开新会话使钩子生效。
-
-### 4. 追加 AGENTS.md 规则
+### 追加 AGENTS.md 规则
 
 把 `~/.zcode/AGENTS.md` 末尾追加下面这段（追加前先备份：`cp ~/.zcode/AGENTS.md ~/.zcode/AGENTS.md.bak`）：
 
@@ -120,7 +111,7 @@ ZCode 每轮注入所有**启用中** skill 的 name + 250 字符 description，
 事实那一半由同仓的 [memory-loop](../memory-loop/README.md) 承接：agent 收尾时用 `/memory-add` 写事实候选，
 `/memory-loop` 蒸馏进 `<repo>/.agents/memory/MEMORY.md`，随仓库同步。
 
-### 5. 让钩子生效
+### 让钩子生效
 
 hook 配置在**会话启动或恢复时加载**，运行中的回合不热加载 —— 开新会话，或回到原会话再发一条消息都行
 （2026-11-30 实测：恢复的会话会重新走一遍插件解析）。
@@ -154,19 +145,16 @@ cat "${ZCODE_PLUGIN_DATA:-$TEMP/skill-forge}/nudge-state.json"
 | 两个入口都有顶层兜底 | 库函数意外抛错也退化为放行（空输出 + exit 0），不会以 exit 1 丢掉当次注入或提醒；兜底这一笔在遥测里记成 `fail_open` 并带错误摘要；`tests/hook-fail-open.test.mjs` 逐个守着。节流状态只落在宿主给的 `ZCODE_PLUGIN_DATA`（必须是绝对路径、不含 `..`）里，拿不到或不合规就退回临时目录下的 `skill-forge/` |
 | 插件 hooks 在设置页只读 | 不能单独开关某一条，只能整体启用/停用插件 |
 | 项目级 hooks 默认待信任 | `<workspace>/.zcode/config.json` 里的 hooks 不会直接执行：走 `admission → evaluateDispatch()`，`trustState` 默认 `pending_trust`，需逐仓库显式信任；声明摘要一变即 `stale_digest`。**不是被策略禁止**，只是门槛高 —— 这正是本插件用用户级 hooks 代替工作区钩子的原因 |
-| 改插件后需同步更新 | 改动插件后执行 `siltloop update --harness <target>` 以同步渲染产物与锁档哈希 |
+| 改插件后需同步更新 | 插件接入 `siltloop`（M2）后，改动插件要执行一次 update，让渲染产物与锁档哈希跟上 |
 | 用户级遮蔽项目级 | ZCode 既定行为，非本插件可控：同名 skill 时 `~/.zcode/skills/` 那份胜出 |
 | 工作区在 home 下不推 | 项目级落点会与用户级目录重合，`resolveSkillTarget()` 判定后直接放行 |
 | 落点无标记时回退 cwd | `findProjectRoot()` 从 cwd 向上找**最近的** `.git` / `.zcode` / `.agents`（三者同等，先撞上谁算谁），都没有就用 cwd 本身。这是「就近优先」而非「`.git` 绝对优先」—— 与 ZCode 自己「越深的 `.zcode/skills` 优先级越高」的发现顺序保持一致。三个自研插件的标记表必须一致，由仓库根的 `tests/project-roots.test.mjs` 守住 |
 
 ## 回滚
 
-```bash
-# 卸载：Settings → Plugins → Installed → 点插件 → Uninstall
-# 移除市场：Marketplace sources 面板 → Remove this marketplace
-# 仓库整体删除（含源码）：rm -rf <克隆下来的仓库目录>
+插件接入 `siltloop`（M2）后用 `siltloop uninstall`；在那之前本插件没有安装态可回滚。手动的只有一处 —— 恢复追加过规则的 `AGENTS.md`：
 
-# 恢复 AGENTS.md（用安装第 4 步前的备份）
+```bash
 cp ~/.zcode/AGENTS.md.bak ~/.zcode/AGENTS.md
 ```
 

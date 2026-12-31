@@ -53,7 +53,9 @@ ZCode 对工作区级资源的处理是不一致的（源码确认）：
 
 ## 安装
 
-在市场里 Install `project-guardrails` → **开新会话，或回到原会话再发一条消息**（hook 配置在会话启动或恢复时加载，
+**`siltloop` 目前还不能安装本插件。** 现有的唯一 adapter（Antigravity）只提供 `memory-loop` 与 `cross-review` 两个组件（`siltloop list` 可查）；`project-guardrails` 的适配排在 M2，见根 [README](../../README.md)「Components」。
+
+装上之后要**开新会话，或回到原会话再发一条消息**才生效（hook 配置在会话启动或恢复时加载，
 运行中的回合不热加载；更新后同样，2026-11-30 实测）。
 
 开箱即用的那部分（开场索引）**不用做任何事**。只有当你要加 `context` / `rules`，

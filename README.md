@@ -36,6 +36,8 @@ If you previously installed components using `zcode-plugin`'s `scripts/harness.m
 
 ## Components
 
+Only `memory-loop` and `cross-review` are installable today — that is what the sole adapter so far (Antigravity) offers; `siltloop list` shows the current set. The remaining components below are scheduled for M2.
+
 - **Plugins** (`plugins/`):
   - `memory-loop`: Durable project memory with inbox candidates, distillation, search, and viewer.
   - `skill-forge`: Skill sedimentation rules, Stop-hook nudge, and metadata budget linter.
