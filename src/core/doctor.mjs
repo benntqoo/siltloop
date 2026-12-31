@@ -1,9 +1,9 @@
 // src/core/doctor.mjs — 跨 harness 診斷（D1–D6，支援 user/project scope 與 ownedFiles 包含性檢查）。唯讀。
 import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { isLink, resolveInsideBase, resolveLinkTarget } from "./fs-ops.mjs";
 import { hashDirectory } from "./hash.mjs";
-import { readLockfile } from "./lockfile.mjs";
+import { findLegacyLockfiles, readLockfile } from "./lockfile.mjs";
 
 const samePath = (a, b) =>
   process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
@@ -12,12 +12,11 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
   const checks = [];
   const fixSuggestions = [];
   const push = (code, severity, subject, message) => checks.push({ code, severity, subject, message });
+  // 警告數一律由 checks 推導，三條返回路徑才不會各算各的。
+  const warnCount = () => checks.filter((c) => c.severity === "WARN").length;
 
-  // 偵測同目錄下的舊版鎖檔（.zcode-harness-lock.json / .harness-lock.json），避免舊→新交接靜默空轉
-  const lockDir = dirname(lockPath);
-  const legacyFiles = [".zcode-harness-lock.json", ".harness-lock.json"]
-    .map((n) => join(lockDir, n))
-    .filter((p) => p !== lockPath && existsSync(p));
+  // 同目錄留有舊版鎖檔時提示遷移，避免舊→新交接靜默空轉
+  const legacyFiles = findLegacyLockfiles(lockPath);
 
   // D1：鎖檔完整性
   const loaded = readLockfile(lockPath, repoRoot);
@@ -34,7 +33,7 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
     return {
       ok: true,
       hardFails: 0,
-      warnings: 1 + legacyFiles.length,
+      warnings: warnCount(),
       checks,
       ...(fixDryRun
         ? {
@@ -51,7 +50,7 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
   }
   if (loaded.error) {
     push("D1", "FAIL", lockPath, loaded.error);
-    return { ok: false, hardFails: 1, warnings: 0, checks, ...(fixDryRun ? { fixSuggestions } : {}) };
+    return { ok: false, hardFails: 1, warnings: warnCount(), checks, ...(fixDryRun ? { fixSuggestions } : {}) };
   }
   push("D1", "PASS", lockPath, `鎖檔合法（schema v${loaded.data.schemaVersion}，${loaded.data.entries.length} 條登記）`);
 
@@ -145,7 +144,7 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
   }
 
   const hardFails = checks.filter((c) => c.severity === "FAIL").length;
-  const warnings = checks.filter((c) => c.severity === "WARN").length;
+  const warnings = warnCount();
   return {
     ok: hardFails === 0,
     hardFails,

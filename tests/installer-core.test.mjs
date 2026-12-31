@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { mergeJsonConfigSafe } from "../src/core/config-merge.mjs";
 import {
@@ -16,7 +16,15 @@ import {
   resolveLinkTarget,
 } from "../src/core/fs-ops.mjs";
 import { hashDirectory, hashFileMap } from "../src/core/hash.mjs";
-import { defaultLockPath, legacyLockPath, readLockfile, removeEntry, upsertEntry, writeLockfile } from "../src/core/lockfile.mjs";
+import {
+  defaultLockPath,
+  findLegacyLockfiles,
+  legacyLockPath,
+  readLockfile,
+  removeEntry,
+  upsertEntry,
+  writeLockfile,
+} from "../src/core/lockfile.mjs";
 
 const MADE = [];
 const LINKS = [];
@@ -224,4 +232,20 @@ test("G6 defaultLockPath 與 legacyLockPath：user 與 project scope 皆使用 .
     legacyLockPath({ scope: "project", homeDir: "/fake/home", projectRoot: "/fake/proj" }),
     join("/fake/proj", ".agents", ".harness-lock.json"),
   );
+});
+
+test("N4 findLegacyLockfiles：回報與 lockPath 同目錄、實際存在的舊版鎖檔", () => {
+  const dir = tmp("inst-core-legacy-");
+  const lockPath = join(dir, ".siltloop-lock.json");
+  assert.deepEqual(findLegacyLockfiles(lockPath), []);
+
+  const userLegacy = join(dir, basename(legacyLockPath({ scope: "user", homeDir: dir })));
+  const projectLegacy = join(dir, basename(legacyLockPath({ scope: "project", projectRoot: dir })));
+  writeFileSync(userLegacy, "{}", "utf-8");
+  assert.deepEqual(findLegacyLockfiles(lockPath), [userLegacy]);
+  writeFileSync(projectLegacy, "{}", "utf-8");
+  assert.deepEqual(findLegacyLockfiles(lockPath), [userLegacy, projectLegacy]);
+
+  // lockPath 本身就沿用舊名時（使用者以 --lock 指定），不算殘留。
+  assert.deepEqual(findLegacyLockfiles(projectLegacy), [userLegacy]);
 });

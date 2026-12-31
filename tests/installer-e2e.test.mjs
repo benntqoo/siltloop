@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createDirLink, isLink, removeLinkOnly } from "../src/core/fs-ops.mjs";
+import { legacyLockPath } from "../src/core/lockfile.mjs";
 import { runCli } from "../src/cli.mjs";
 
 const REAL_REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -310,4 +311,51 @@ test("S4 舊鎖檔偵測遷移提示 ＋ G6 跨 cwd 呼叫 bin/siltloop.mjs", ()
   );
   assert.equal(rConf.status, 3);
   assert.match(JSON.parse(rConf.stdout).error, /舊版 harness 鎖檔/);
+});
+
+/** 以 bin/siltloop.mjs 為入口、帶 --json 跑一個子命令；cwd 與環境由呼叫端隔離。 */
+function runBin(args, cwd, env) {
+  return spawnSync(process.execPath, [HARNESS_CLI, ...args, "--json"], { cwd, env, encoding: "utf-8" });
+}
+
+test("N5 doctor：新鎖檔損毀且留有舊鎖檔時，warnings 仍等於 checks 裡的 WARN 條數", () => {
+  const scratch = tmp("inst-e2e-n5-");
+  const fakeHome = join(scratch, "home");
+  const newLock = join(fakeHome, ".agents", ".siltloop-lock.json");
+  mkdirSync(join(fakeHome, ".agents"), { recursive: true });
+  writeFileSync(legacyLockPath({ scope: "user", homeDir: fakeHome }), JSON.stringify({ schemaVersion: 1, entries: [] }), "utf-8");
+  writeFileSync(newLock, "{ 不是 JSON", "utf-8");
+
+  const r = runBin(["doctor", "--harness", "antigravity", "--home", fakeHome, "--lock", newLock], scratch, { ...process.env, PLUGIN_TELEMETRY: "off" });
+  assert.equal(r.status, 1, r.stderr);
+  const doc = JSON.parse(r.stdout);
+  assert.equal(doc.hardFails, 1);
+  assert.ok(doc.checks.some((c) => c.severity === "WARN" && c.message.includes("舊版 harness 鎖檔")), JSON.stringify(doc.checks));
+  assert.equal(doc.warnings, doc.checks.filter((c) => c.severity === "WARN").length);
+});
+
+test("N9 diff：留有舊版鎖檔時附遷移提示，沒有舊鎖檔則不多說", () => {
+  const scratch = tmp("inst-e2e-n9-");
+  const fakeHome = join(scratch, "home");
+  const newLock = join(fakeHome, ".agents", ".siltloop-lock.json");
+  const env = { ...process.env, PLUGIN_TELEMETRY: "off" };
+  const args = ["diff", "--harness", "antigravity", "--home", fakeHome, "--lock", newLock];
+  mkdirSync(join(fakeHome, ".agents"), { recursive: true });
+
+  const clean = runBin(args, scratch, env);
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.equal("hint" in JSON.parse(clean.stdout), false);
+
+  const oldLock = legacyLockPath({ scope: "user", homeDir: fakeHome });
+  writeFileSync(oldLock, JSON.stringify({ schemaVersion: 1, entries: [] }), "utf-8");
+  const legacy = runBin(args, scratch, env);
+  assert.equal(legacy.status, 0, legacy.stderr);
+  const doc = JSON.parse(legacy.stdout);
+  assert.equal(doc.legacyLockfiles.length, 1);
+  assert.equal(basename(doc.legacyLockfiles[0]), basename(oldLock));
+  assert.match(doc.hint, /舊版 harness 鎖檔/);
+  assert.deepEqual(
+    doc.diffs.map((d) => d.state),
+    ["not-installed", "not-installed"],
+  );
 });

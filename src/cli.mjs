@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ADAPTERS, getAdapters } from "./adapters/index.mjs";
 import { runDoctor } from "./core/doctor.mjs";
-import { defaultLockPath } from "./core/lockfile.mjs";
+import { LEGACY_LOCK_HINT, defaultLockPath, findLegacyLockfiles } from "./core/lockfile.mjs";
 import { ConflictError, computeDiff, executeActions, executeUninstall } from "./core/planner.mjs";
 
 const REPO_ROOT = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
@@ -179,7 +179,12 @@ export function runCli(argv, { repoRoot = REPO_ROOT } = {}) {
   if (opts.cmd === "diff") {
     try {
       const diffs = computeDiff(actions, { lockPath });
-      return { exitCode: 0, payload: { cmd: "diff", lockPath, diffs } };
+      // 舊鎖檔還在時，not-installed 的意思是「由舊 harness 管理」，不是「沒裝」—— 把這件事說出來。
+      const legacyLockfiles = findLegacyLockfiles(lockPath);
+      return {
+        exitCode: 0,
+        payload: { cmd: "diff", lockPath, diffs, ...(legacyLockfiles.length ? { legacyLockfiles, hint: LEGACY_LOCK_HINT } : {}) },
+      };
     } catch (err) {
       return { exitCode: 1, payload: { error: String(err?.message ?? err) } };
     }
@@ -229,6 +234,7 @@ function printHuman(res) {
   }
   if (p.cmd === "diff") {
     for (const d of p.diffs) console.log(`  ${d.state.padEnd(26)} ${d.id} → ${d.targetPath}`);
+    if (p.hint) console.log(`\n⚠️ ${p.hint}\n   ${p.legacyLockfiles.join("\n   ")}`);
     return;
   }
   console.log(`[${p.cmd}]${p.dryRun ? " (DRY-RUN)" : ""} lock=${p.lockPath}`);

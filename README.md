@@ -28,11 +28,11 @@ siltloop doctor --harness antigravity
 
 ## Migrating from Legacy `zcode-plugin` Harness
 
-If you previously installed components using `zcode-plugin`'s `scripts/harness.mjs` (which wrote `~/.agents/.zcode-harness-lock.json` or `<repo>/.agents/.harness-lock.json`), `siltloop doctor` will detect the legacy lockfile and warn you. To migrate cleanly without duplicate skill links:
+If you previously installed components using `zcode-plugin`'s `scripts/harness.mjs` (which wrote `~/.agents/.zcode-harness-lock.json` or `<repo>/.agents/.harness-lock.json`), `siltloop doctor` and `siltloop diff` report the legacy lockfile, and a conflicting `siltloop install` tells you to clean it up first. To migrate cleanly without duplicate skill links:
 
-1. Uninstall old entries using the legacy harness (`node <zcode-plugin>/scripts/harness.mjs uninstall --harness antigravity`), or manually remove the legacy lockfile and any renamed skill link under `~/.gemini/config/skills/`.
+1. Uninstall the old entries with the legacy harness: `node <zcode-plugin>/scripts/harness.mjs uninstall --harness antigravity`. This removes the components and the old skill link but leaves an **empty** legacy lockfile behind — delete it: `rm ~/.agents/.zcode-harness-lock.json` (project scope: `<repo>/.agents/.harness-lock.json`). If the legacy harness is not at hand, remove that lockfile and the renamed skill link under `~/.gemini/config/skills/` by hand instead.
 2. Run `siltloop install --harness antigravity`.
-3. Verify with `siltloop doctor --harness antigravity`.
+3. Verify with `siltloop doctor --harness antigravity` — it should no longer report a legacy lockfile.
 
 ## Components
 

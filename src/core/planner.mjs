@@ -11,7 +11,7 @@ import {
   resolveLinkTarget,
 } from "./fs-ops.mjs";
 import { codePointSort, hashDirectory, hashFileMap } from "./hash.mjs";
-import { entryId, readLockfile, removeEntry, upsertEntry, writeLockfile } from "./lockfile.mjs";
+import { entryId, findLegacyLockfiles, readLockfile, removeEntry, upsertEntry, writeLockfile } from "./lockfile.mjs";
 
 export class ConflictError extends Error {
   constructor(message) {
@@ -126,11 +126,7 @@ export function executeActions(actions, { lockPath, sourceRepo, dryRun = false, 
 
     const targetExists = existsSync(act.targetPath) || isLink(act.targetPath);
     if (targetExists && !prev && !force) {
-      const lockDir = dirname(lockPath);
-      const hasLegacy = [".zcode-harness-lock.json", ".harness-lock.json"].some(
-        (n) => join(lockDir, n) !== lockPath && existsSync(join(lockDir, n)),
-      );
-      const legacyHint = hasLegacy
+      const legacyHint = findLegacyLockfiles(lockPath).length
         ? "；偵測到舊版 harness 鎖檔，建議先以舊腳本 uninstall 並清理改名前的舊技能連結後再執行 siltloop install"
         : "";
       throw new ConflictError(`目標位置已存在且未登記於鎖檔（請確認或加 --force${legacyHint}）：${act.targetPath}`);
