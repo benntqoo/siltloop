@@ -17,7 +17,7 @@ NODE="${NODE:-node}"
 PY="${PY:-$(command -v python || command -v python3)}"
 
 # 夹具根：默认在仓库根的 .workbuddy/（gitignored），可用 DP_TEST_BASE 覆盖。
-# 不写死机器路径 —— 这套测试要能在 CI 与 scripts/healthcheck.mjs 里跑。
+# 不写死机器路径 —— 这套测试要能在 CI 里跑。
 # （2026-11-29：此前写死 D:/…，且没接进任何例行检查；钩子默认路径改成 .agents/HANDOFF.md 之后
 #   夹具还停在根目录 handoff.md ⇒ 10 条直接红、A14 四条空对空假绿、B5 空转，两天无人察觉。）
 BASE_U="${DP_TEST_BASE:-$(cd "$PLUGIN/../.." && pwd)/.workbuddy/tmp/dp-test}"

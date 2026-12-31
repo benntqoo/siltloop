@@ -9,7 +9,7 @@
 //         同一会话第二次 → 放行（节流）。
 //
 // 拦截时连提示文案一起断言：文案里要给出命令落点，否则模型被推之后仍然只会写 skill。
-// 入口经 pluginFile 取，带 ACCEPT_INSTALLED=1 时跑在安装态上。
+// 入口经 pluginFile 取，带 SILTLOOP_INSTALLED_ROOT 时跑在安装态上。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

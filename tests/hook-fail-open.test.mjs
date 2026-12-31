@@ -24,7 +24,7 @@ import { join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { pluginFile } from "./support/plugin-file.mjs";
 
-// 带 ACCEPT_INSTALLED=1 时取安装态（scripts/accept-plugin-update.mjs 的 C 面）：同一份夹具跑在激活的安装缓存上
+// 带 SILTLOOP_INSTALLED_ROOT 时取安装态：同一份夹具跑在指定的安装根目录上
 const hookPath = (file) => pluginFile(import.meta.url, file);
 
 // 生产的遥测文件：测试前后大小必须相同

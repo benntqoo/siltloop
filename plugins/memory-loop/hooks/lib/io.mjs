@@ -63,7 +63,7 @@ export function emitPermission(decision, reason) {
 
 // ---- 钩子遥测（单人使用的故障可见性）----
 // fail-open 的代价是故障不可见：这里把每次输出/放行同步记一行到
-// ~/.zcode/hooks/plugin-telemetry.jsonl（scripts/healthcheck.mjs 的 E 面汇总）。
+// ~/.zcode/hooks/plugin-telemetry.jsonl（本机文件；fail_open 行是「当次注入已丢」唯一留得下的痕迹）。
 // 三条硬约束：同步写（exit 前落盘）、自带轮转（512KB/2000 行）、任何失败绝不影响钩子。
 // 关闭：PLUGIN_TELEMETRY=off（CI 自动关）。
 const T0 = Date.now();

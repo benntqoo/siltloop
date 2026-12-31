@@ -55,7 +55,7 @@ Explicit owner decisions documented in the repository's own `AGENTS.md`, task di
 
 - Repository-specific conventions (signing/keystore policy, dispatch/review report archival policy, task queue order, release/push authorization, and package naming) are governed by the project's own `AGENTS.md` or ADRs.
 
-If a task or project document records a newer owner decision that conflicts with an earlier one, the newer decision wins; note it in the report.
+If a task or project document records a newer owner decision that conflicts with this skill — its red lines included — the newer decision wins; note it in the report.
 
 ## Adversarial pass (merged from prior review skills)
 

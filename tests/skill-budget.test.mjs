@@ -7,8 +7,8 @@
 //   3. 同名遮蔽只作用于「出现过多于一次」的名字 —— 后加进来的内置 skill 不能被误删
 //      （2026-11-30 踩过：应用内置的 dynamic-workflows 就是这样丢的，对照真值才发现）。
 //
-// 纯函数直接 import 仓库源（由体检 B 面的逐字节比对担保）；命令行入口经 pluginFile 取，
-// 带 ACCEPT_INSTALLED=1 时跑在安装态上。
+// 纯函数直接 import 仓库源；命令行入口经 pluginFile 取，
+// 带 SILTLOOP_INSTALLED_ROOT 时跑在安装态上。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

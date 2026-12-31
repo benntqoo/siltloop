@@ -83,7 +83,7 @@ test("M1 回归：死行判定与 Python 同语义（2 死 2 活，三场景各�
   }
 });
 
-test("Python 真源闸对同一夹具报同样的死行数（本机装了 doc-protocol 才跑）", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
+test("Python 真源闸对同一夹具报同样的死行数", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
   const root = tmpRepo({ "handoff.md": LEDGER, "doc-budget.json": BUDGET });
   try {
     const r = spawnSync(PY, ["-I", "-X", "utf8", PY_SCRIPT, "--root", root], {
@@ -104,7 +104,7 @@ test("Python 真源闸对同一夹具报同样的死行数（本机装了 doc-pr
 // 此前这里是一条「分叉守卫」—— python 读到文件末尾、钩子止于下一个同级标题，测试把不一致钉住。
 // 现在 python 也止于同级或更高级标题，这条改成一致性断言：任一侧再变，这里会红。
 // 同一夹具在 bash 套件里对**仓库源**脚本再跑一遍（A21）；这里对账的是**安装态**脚本。
-test("ledger.to 为空时两侧区间一致 —— 都止于下一个同级标题，正文区的表格行不算账本（本机装了 doc-protocol 才跑）", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
+test("ledger.to 为空时两侧区间一致 —— 都止于下一个同级标题，正文区的表格行不算账本", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
   // 账本段（区间应当正好是它）与其后的日志段分开写：期望的行数由数组给出，不靠数
   const ledgerPart = [
     "## 待办账本",
@@ -154,7 +154,7 @@ test("ledger.to 为空时两侧区间一致 —— 都止于下一个同级标�
 
 // `from` / `to` 写成非法正则时两侧同语义（2026-11-30）：钩子的 makeMatcher 回退成字面量前缀匹配、照常注入，
 // python 此前 re.compile 直接抛错、整个闸崩掉（exit 1、没有 JSON 报告）。现在闸同样回退，并留一条 warning。
-test("ledger.from 不是合法正则时两侧一致 —— 都回退成字面量前缀匹配，闸不崩并留一条 warning（本机装了 doc-protocol 才跑）", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
+test("ledger.from 不是合法正则时两侧一致 —— 都回退成字面量前缀匹配，闸不崩并留一条 warning", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
   // 夹具只留账本一项检查：交接文档指到夹具位置，其余三节显式关掉 ——
   // 否则「文档缺失」「段头不合规」会让闸 exit 1，把真正要验的东西盖住（第一版就是这么红的）。
   const budget = (ledger) => ({
@@ -563,7 +563,7 @@ test("loadBudgetConfig：空数组与非数组仍回退默认（既有行为不�
   }
 });
 
-test("跨侧：只声明 documents 的 id / path，两侧都按默认阈值判超限、按默认 required 判缺席（本机装了 doc-protocol 才跑）", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
+test("跨侧：只声明 documents 的 id / path，两侧都按默认阈值判超限、按默认 required 判缺席", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
   // 夹具带一个正常的账本节：否则闸找不到首个二级标题、把整个文件当账本，账本节的超限会混进来
   const body = [
     "# handoff",
@@ -676,7 +676,7 @@ test("守卫：from 缺省、或 from 命中时账本区不变；表格块「显
   }
 });
 
-test("跨侧：显式 from 一行都没命中，闸的账本区为空；只有 from 找不到时另记一条 warning（本机装了 doc-protocol 才跑）", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
+test("跨侧：显式 from 一行都没命中，闸的账本区为空；只有 from 找不到时另记一条 warning", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
   const run = (budget) => {
     const root = tmpRepo({ "doc-budget.json": budget, "handoff.md": NARRATIVE.join("\n") });
     try {
@@ -755,7 +755,7 @@ test("钩子：documents 写成空数组 = 没写 —— 按默认清单注入�
   }
 });
 
-test("跨侧：闸对空数组也按默认清单查（超限照常报红），并留一条 warning（本机装了 doc-protocol 才跑）", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
+test("跨侧：闸对空数组也按默认清单查（超限照常报红），并留一条 warning", { skip: !PY || !existsSync(PY_SCRIPT) }, () => {
   const root = tmpRepo({ ...DEFAULT_LAYOUT, "doc-budget.json": EMPTY_DOCUMENTS });
   try {
     const r = spawnSync(PY, ["-I", "-X", "utf8", PY_SCRIPT, "--root", root], { encoding: "utf-8", env: { ...process.env, PYTHONUTF8: "1" } });

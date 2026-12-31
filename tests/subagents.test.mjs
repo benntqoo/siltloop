@@ -1,4 +1,4 @@
-// 子智能体的分发源（subagents/<名>.md）与它的漂移比对（scripts/healthcheck.mjs 的 F 面）。
+// 子智能体的分发源（subagents/<名>.md）与它的漂移比对（src/core/agent-def.mjs）。
 //
 // 两件事：
 //   1. 分发源的规格。每个文件都是「复制到 ~/.zcode/agents/ 就能用」的成品（`AGENTS.md` 是路由片段母本，
