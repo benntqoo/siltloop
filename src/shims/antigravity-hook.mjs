@@ -19,9 +19,34 @@ export function buildZcodePayload(agyPayload, fallbackEvent = "SessionStart") {
     cwd,
   };
   if (p.conversationId && !out.session_id) out.session_id = p.conversationId;
+  if (p.continuationActive === true && out.stop_hook_active === undefined) {
+    out.stop_hook_active = true;
+  }
   if (p.toolCall && typeof p.toolCall === "object") {
     out.tool_name = p.toolCall.name;
-    out.tool_input = p.toolCall.args ?? {};
+    const rawArgs = p.toolCall.args && typeof p.toolCall.args === "object" ? p.toolCall.args : {};
+    const toolInput = { ...rawArgs };
+    // Antigravity 工具參數多採 PascalCase，補齊 ZCode 守衛規則慣用的 snake_case 別名
+    if (typeof rawArgs.CommandLine === "string" && toolInput.command === undefined) {
+      toolInput.command = rawArgs.CommandLine;
+    }
+    const pathVal = rawArgs.Path ?? rawArgs.TargetFile ?? rawArgs.AbsolutePath;
+    if (typeof pathVal === "string" && toolInput.file_path === undefined) {
+      toolInput.file_path = pathVal;
+    }
+    const contentVal = rawArgs.Content ?? rawArgs.CodeContent;
+    if (typeof contentVal === "string" && toolInput.content === undefined) {
+      toolInput.content = contentVal;
+    }
+    const newVal = rawArgs.Replacement ?? rawArgs.ReplacementContent;
+    if (typeof newVal === "string" && toolInput.new_string === undefined) {
+      toolInput.new_string = newVal;
+    }
+    const oldVal = rawArgs.Target ?? rawArgs.TargetContent;
+    if (typeof oldVal === "string" && toolInput.old_string === undefined) {
+      toolInput.old_string = oldVal;
+    }
+    out.tool_input = toolInput;
   }
   return out;
 }
@@ -122,11 +147,15 @@ if (isDirectEntry(process.argv[1], import.meta.url)) {
     const agyPayload = await readStdin();
     const zcodePayload = buildZcodePayload(agyPayload);
     const timeoutMs = Number(process.env.HARNESS_SHIM_TIMEOUT_MS) || 8000;
+    const childEnv = { ...process.env };
+    if (process.env.PLUGIN_DATA && !childEnv.ZCODE_PLUGIN_DATA) {
+      childEnv.ZCODE_PLUGIN_DATA = process.env.PLUGIN_DATA;
+    }
     const r = spawnSync(process.execPath, [targetHook], {
       input: JSON.stringify(zcodePayload),
       encoding: "utf-8",
       timeout: timeoutMs,
-      env: process.env,
+      env: childEnv,
     });
     if (r.error || r.status !== 0) {
       recordFailure(pluginRoot, {

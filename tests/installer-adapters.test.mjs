@@ -8,6 +8,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ADAPTERS } from "../src/adapters/index.mjs";
 import { antigravityAdapter } from "../src/adapters/antigravity.mjs";
+import { codexAdapter } from "../src/adapters/codex.mjs";
+import { geminiCliAdapter } from "../src/adapters/gemini-cli.mjs";
+import { opencodeAdapter } from "../src/adapters/opencode.mjs";
+import { workbuddyAdapter } from "../src/adapters/workbuddy.mjs";
 import { hashDirectory } from "../src/core/hash.mjs";
 import { buildZcodePayload, translateOutput } from "../src/shims/antigravity-hook.mjs";
 
@@ -28,15 +32,16 @@ process.on("exit", () => {
   }
 });
 
-test("antigravityAdapter.plan：memory-loop 產出根目錄 hooks.json（timeout:10）、shim 與降級技能（無 $ARGUMENTS 殘留）", () => {
+test("antigravityAdapter.plan：全組件（3 插件＋2 技能＋4 子代理）契約驗證", () => {
   const actions = antigravityAdapter.plan({
     repoRoot: REPO_ROOT,
     scope: "user",
     mode: "auto",
     homeDir: "C:/fake-home",
   });
-  assert.equal(actions.length, 2);
+  assert.equal(actions.length, 9);
 
+  // 1. memory-loop
   const ml = actions.find((a) => a.name === "memory-loop");
   assert.ok(ml);
   assert.equal(ml.kind, "plugin");
@@ -52,12 +57,73 @@ test("antigravityAdapter.plan：memory-loop 產出根目錄 hooks.json（timeout
   assert.doesNotMatch(ml.files["skills/memory-loop/SKILL.md"], /\$ARGUMENTS/, "降級技能不應殘留 $ARGUMENTS");
   assert.match(ml.files["skills/memory-add/SKILL.md"], /\.gemini/);
 
-  const hooks = JSON.parse(ml.files["hooks.json"]);
-  const ss = hooks["memory-loop-session"]?.SessionStart;
+  const mlHooks = JSON.parse(ml.files["hooks.json"]);
+  const ss = mlHooks["memory-loop-session"]?.SessionStart;
   assert.ok(Array.isArray(ss) && ss.length === 1);
   assert.equal(ss[0].type, "command");
   assert.equal(ss[0].timeout, 10);
   assert.match(ss[0].command, /antigravity-hook\.mjs recall-memory/);
+
+  // 2. project-guardrails（SessionStart 扁平 2 條 + PreToolUse 分組 matcher:"*" + guardrails 降級技能）
+  const pg = actions.find((a) => a.name === "project-guardrails");
+  assert.ok(pg);
+  assert.equal(pg.kind, "plugin");
+  assert.equal(pg.mode, "copy");
+  assert.equal(pg.files["hooks/hooks.json"], undefined);
+  assert.ok(pg.files["hooks/session-rules.mjs"]);
+  assert.ok(pg.files["hooks/session-entrypoints.mjs"]);
+  assert.ok(pg.files["hooks/pretooluse-guard.mjs"]);
+  assert.ok(pg.files["shims/antigravity-hook.mjs"]);
+  assert.doesNotMatch(pg.files["skills/guardrails/SKILL.md"], /\$ARGUMENTS/);
+  const pgHooks = JSON.parse(pg.files["hooks.json"]);
+  assert.equal(pgHooks["project-guardrails-session"]?.SessionStart?.length, 2);
+  const preGroups = pgHooks["project-guardrails-pretool"]?.PreToolUse;
+  assert.ok(Array.isArray(preGroups) && preGroups.length === 1);
+  assert.equal(preGroups[0].matcher, "*");
+  assert.equal(preGroups[0].hooks[0].type, "command");
+  assert.match(preGroups[0].hooks[0].command, /antigravity-hook\.mjs pretooluse-guard/);
+
+  // 3. skill-forge（SessionStart 扁平 + Stop 扁平 + scripts/skill-budget.mjs + 2 降級技能）
+  const sf = actions.find((a) => a.name === "skill-forge");
+  assert.ok(sf);
+  assert.equal(sf.kind, "plugin");
+  assert.equal(sf.mode, "copy");
+  assert.equal(sf.files["hooks/hooks.json"], undefined);
+  assert.ok(sf.files["hooks/session-skill-rules.mjs"]);
+  assert.ok(sf.files["hooks/stop-skill-nudge.mjs"]);
+  assert.ok(sf.files["scripts/skill-budget.mjs"]);
+  assert.ok(sf.files["shims/antigravity-hook.mjs"]);
+  assert.match(sf.files["skills/skill-forge/SKILL.md"], /\.agents\/skills\//, "skill-forge 應對齊 D-SK1 落點說明");
+  assert.doesNotMatch(sf.files["skills/skill-forge/SKILL.md"], /\$ARGUMENTS/);
+  assert.doesNotMatch(sf.files["skills/skill-audit/SKILL.md"], /installed_plugins\.json/);
+  assert.doesNotMatch(sf.files["skills/skill-audit/SKILL.md"], /\$ARGUMENTS/);
+  const sfHooks = JSON.parse(sf.files["hooks.json"]);
+  assert.equal(sfHooks["skill-forge-session"]?.SessionStart?.length, 1);
+  assert.equal(sfHooks["skill-forge-stop"]?.Stop?.length, 1);
+  assert.equal(sfHooks["skill-forge-stop"].Stop[0].type, "command");
+  assert.match(sfHooks["skill-forge-stop"].Stop[0].command, /antigravity-hook\.mjs stop-skill-nudge/);
+
+  // 4. skills（cross-review + doc-protocol）
+  for (const sk of ["cross-review", "doc-protocol"]) {
+    const act = actions.find((a) => a.name === sk);
+    assert.ok(act, `缺少技能 ${sk}`);
+    assert.equal(act.kind, "skill");
+    assert.equal(act.mode, "junction");
+  }
+
+  // 5. 4 subagents（implementer / researcher / spec-reviewer / standards-reviewer）
+  for (const sub of ["implementer", "researcher", "spec-reviewer", "standards-reviewer"]) {
+    const act = actions.find((a) => a.name === sub);
+    assert.ok(act, `缺少子代理 ${sub}`);
+    assert.equal(act.kind, "subagent");
+    assert.equal(act.mode, "copy");
+    assert.ok(act.files["plugin.json"]);
+    const agentMd = act.files[`agents/${sub}.md`];
+    assert.ok(agentMd, `缺少 agents/${sub}.md`);
+    assert.match(agentMd, /\bsubagent:\s*true\b/);
+    assert.match(agentMd, /\bread_file\b/);
+    assert.doesNotMatch(agentMd, /^\s+-\s+(?:Read|Bash|Skill)$/m, "應將 ZCode 工具名轉譯為 Antigravity 工具名");
+  }
 });
 
 test("antigravityAdapter.plan（R1+R7）：--mode copy 雜湊與磁碟一致；project scope 定位式指向 .agents/plugins/", () => {
@@ -99,13 +165,22 @@ test("antigravity-hook shim（R9+R10）：正常轉譯＋子鉤子非零失敗�
     conversationId: "conv-1",
     workspacePaths: ["/ws/demo"],
     hookEventName: "PreToolUse",
-    toolCall: { id: "t1", name: "run_command", args: { CommandLine: "echo hi" } },
+    toolCall: { id: "t1", name: "run_command", args: { CommandLine: "echo hi", Path: "a/.env" } },
   });
   assert.equal(zp.hook_event_name, "PreToolUse");
   assert.equal(zp.cwd, "/ws/demo");
   assert.equal(zp.session_id, "conv-1");
   assert.equal(zp.tool_name, "run_command");
-  assert.deepEqual(zp.tool_input, { CommandLine: "echo hi" });
+  assert.equal(zp.tool_input.CommandLine, "echo hi");
+  assert.equal(zp.tool_input.command, "echo hi");
+  assert.equal(zp.tool_input.file_path, "a/.env");
+
+  const zpStop = buildZcodePayload({
+    conversationId: "conv-2",
+    hookEventName: "Stop",
+    continuationActive: true,
+  });
+  assert.equal(zpStop.stop_hook_active, true, "Antigravity continuationActive 必須映射到 stop_hook_active");
 
   assert.deepEqual(
     translateOutput("SessionStart", JSON.stringify({ hookSpecificOutput: { additionalContext: "hello memory" } })),
@@ -159,12 +234,16 @@ test("antigravity-hook shim（R9+R10）：正常轉譯＋子鉤子非零失敗�
   assert.match(rSlow.stderr, /\[antigravity-hook fail_open\].*reason=timeout/);
 });
 
-test("M1 capabilities 契約斷言（docs/spec/adapter-skills-spec.md §2.1）：所有註冊 adapter 必宣告全部技能規格欄位", () => {
+test("M1/M2 capabilities 契約斷言（adapter-skills-spec §2.1 & subagent-hook-support §4.3）：5 個 adapter 齊全、排除 gemini-desktop", () => {
   const VALID_PRECEDENCE = new Set(["same", "agents_first", "native_first", "native_only"]);
   const VALID_SCOPE = new Set(["project", "user"]);
   const VALID_MODE = new Set(["junction", "copy"]);
+  const VALID_HOOK_LOC = new Set(["plugin_root", "settings_json", "hooks_json", "js_plugin"]);
+  const VALID_SUBAGENT_FMT = new Set(["markdown", "toml", "extension", "none"]);
 
-  assert.ok(ADAPTERS.size >= 1, "至少應有一個已註冊 adapter");
+  assert.deepEqual([...ADAPTERS.keys()], ["antigravity", "codex", "opencode", "gemini-cli", "workbuddy"]);
+  assert.equal(ADAPTERS.has("gemini-desktop"), false, "D-SK2：消費版 Gemini Desktop 必須明確排除");
+
   for (const [id, adapter] of ADAPTERS) {
     const c = adapter.capabilities;
     assert.ok(c && typeof c === "object", `${id} 缺少 capabilities`);
@@ -179,18 +258,90 @@ test("M1 capabilities 契約斷言（docs/spec/adapter-skills-spec.md §2.1）�
     );
     assert.ok(Number.isInteger(c.maxSkillDepth) && c.maxSkillDepth >= 1, `${id}.maxSkillDepth 必須為正整數`);
     assert.equal(typeof c.requiresProjectTrust, "boolean", `${id}.requiresProjectTrust 必須為 boolean`);
+    assert.ok(VALID_HOOK_LOC.has(c.hookConfigLocation), `${id}.hookConfigLocation 非法：${c.hookConfigLocation}`);
+    assert.equal(typeof c.hookTrustGate, "boolean", `${id}.hookTrustGate 必須為 boolean`);
+    assert.ok(VALID_SUBAGENT_FMT.has(c.subagentFormat), `${id}.subagentFormat 非法：${c.subagentFormat}`);
   }
 
-  // antigravity 具體契約值對齊 §2.2
-  const agy = antigravityAdapter.capabilities;
-  assert.equal(agy.projectSkillsDir, ".agents/skills");
-  assert.equal(agy.userSkillsDir, "~/.gemini/config/skills");
-  assert.equal(agy.defaultSkillScope, "project");
-  assert.equal(agy.nativeVsAgentsPrecedence, "same");
-  assert.equal(agy.defaultSkillMode, "junction");
-  assert.equal(agy.supportsJunction, true);
-  assert.equal(agy.maxSkillDepth, 1);
-  assert.equal(agy.requiresProjectTrust, false);
+  // 逐一核對 5 家 adapter 契約值（對齊 adapter-skills-spec §2.2 + subagent-hook-support §4.3）
+  assert.equal(antigravityAdapter.capabilities.projectSkillsDir, ".agents/skills");
+  assert.equal(antigravityAdapter.capabilities.userSkillsDir, "~/.gemini/config/skills");
+  assert.equal(antigravityAdapter.capabilities.defaultSkillMode, "junction");
+  assert.equal(antigravityAdapter.capabilities.hookConfigLocation, "plugin_root");
+  assert.equal(antigravityAdapter.capabilities.hookTrustGate, false);
+  assert.equal(antigravityAdapter.capabilities.subagentFormat, "markdown");
+
+  assert.equal(codexAdapter.capabilities.projectSkillsDir, ".agents/skills");
+  assert.equal(codexAdapter.capabilities.userSkillsDir, "~/.agents/skills");
+  assert.equal(codexAdapter.capabilities.defaultSkillMode, "junction");
+  assert.equal(codexAdapter.capabilities.supportsJunction, true);
+  assert.equal(codexAdapter.capabilities.hookConfigLocation, "hooks_json");
+  assert.equal(codexAdapter.capabilities.hookTrustGate, true);
+  assert.equal(codexAdapter.capabilities.subagentFormat, "toml");
+
+  assert.equal(opencodeAdapter.capabilities.projectSkillsDir, ".agents/skills");
+  assert.equal(opencodeAdapter.capabilities.nativeVsAgentsPrecedence, "agents_first");
+  assert.equal(opencodeAdapter.capabilities.defaultSkillMode, "junction");
+  assert.equal(opencodeAdapter.capabilities.supportsJunction, true);
+  assert.equal(opencodeAdapter.capabilities.hookConfigLocation, "js_plugin");
+  assert.equal(opencodeAdapter.capabilities.hookTrustGate, false);
+  assert.equal(opencodeAdapter.capabilities.subagentFormat, "markdown");
+
+  assert.equal(geminiCliAdapter.capabilities.projectSkillsDir, ".agents/skills");
+  assert.equal(geminiCliAdapter.capabilities.nativeVsAgentsPrecedence, "agents_first");
+  assert.equal(geminiCliAdapter.capabilities.supportsJunction, "unverified");
+  assert.equal(geminiCliAdapter.capabilities.hookConfigLocation, "settings_json");
+  assert.equal(geminiCliAdapter.capabilities.hookTrustGate, false);
+  assert.equal(geminiCliAdapter.capabilities.subagentFormat, "markdown");
+
+  assert.equal(workbuddyAdapter.capabilities.projectSkillsDir, ".workbuddy/skills");
+  assert.equal(workbuddyAdapter.capabilities.userSkillsDir, "~/.workbuddy/skills");
+  assert.equal(workbuddyAdapter.capabilities.nativeVsAgentsPrecedence, "native_only");
+  assert.equal(workbuddyAdapter.capabilities.defaultSkillMode, "copy");
+  assert.equal(workbuddyAdapter.capabilities.supportsJunction, "unverified");
+  assert.equal(workbuddyAdapter.capabilities.hookConfigLocation, "settings_json");
+  assert.equal(workbuddyAdapter.capabilities.hookTrustGate, true);
+  assert.equal(workbuddyAdapter.capabilities.subagentFormat, "markdown");
+});
+
+test("M2 首批技能 Adapter（codex / opencode / gemini-cli / workbuddy）plan 與 detect 契約", () => {
+  const scratch = tmp("inst-m2-skills-adp-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  mkdirSync(join(fakeHome, ".codex"), { recursive: true });
+  mkdirSync(join(fakeHome, ".config", "opencode"), { recursive: true });
+  mkdirSync(join(fakeHome, ".workbuddy"), { recursive: true });
+  mkdirSync(fakeProj, { recursive: true });
+
+  // codex / opencode / gemini-cli 共享 .agents/skills + 預設 junction
+  for (const adp of [codexAdapter, opencodeAdapter, geminiCliAdapter]) {
+    const acts = adp.plan({ repoRoot: REPO_ROOT, scope: "project", mode: "auto", homeDir: fakeHome, projectRoot: fakeProj });
+    assert.equal(acts.length, 2);
+    for (const a of acts) {
+      assert.equal(a.kind, "skill");
+      assert.equal(a.mode, "junction");
+      assert.equal(a.targetPath, join(fakeProj, ".agents", "skills", a.name));
+    }
+    const copyActs = adp.plan({ repoRoot: REPO_ROOT, scope: "user", mode: "copy", homeDir: fakeHome, projectRoot: fakeProj });
+    assert.ok(copyActs.every((a) => a.mode === "copy" && a.targetPath === join(fakeHome, ".agents", "skills", a.name)));
+  }
+
+  // workbuddy 走原生 .workbuddy/skills + 預設強制 copy（D-SK3）
+  const wbProj = workbuddyAdapter.plan({ repoRoot: REPO_ROOT, scope: "project", mode: "auto", homeDir: fakeHome, projectRoot: fakeProj });
+  assert.equal(wbProj.length, 2);
+  for (const a of wbProj) {
+    assert.equal(a.kind, "skill");
+    assert.equal(a.mode, "copy", "D-SK3：workbuddy --mode auto 必為 copy");
+    assert.equal(a.targetPath, join(fakeProj, ".workbuddy", "skills", a.name));
+  }
+  const wbUser = workbuddyAdapter.plan({ repoRoot: REPO_ROOT, scope: "user", mode: "auto", homeDir: fakeHome, projectRoot: fakeProj });
+  assert.ok(wbUser.every((a) => a.mode === "copy" && a.targetPath === join(fakeHome, ".workbuddy", "skills", a.name)));
+
+  // detect 狀態
+  assert.equal(codexAdapter.detect({ homeDir: fakeHome, env: {} }).installed, true);
+  assert.equal(opencodeAdapter.detect({ homeDir: fakeHome, env: {} }).installed, true);
+  assert.equal(workbuddyAdapter.detect({ homeDir: fakeHome, env: {} }).installed, true);
+  assert.equal(geminiCliAdapter.detect({ homeDir: fakeHome, env: {} }).installed, false);
 });
 
 test("M1 adapter 動態探測（detect / probeTrace）：cli_flag > env > default_home > fallback_home", () => {

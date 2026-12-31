@@ -1,7 +1,17 @@
-// src/adapters/index.mjs — Adapter 註冊表（antigravity 先行）。
+// src/adapters/index.mjs — Adapter 註冊表（M2：antigravity 全組件＋codex / opencode / gemini-cli / workbuddy 技能層）。
 import { antigravityAdapter } from "./antigravity.mjs";
+import { codexAdapter } from "./codex.mjs";
+import { geminiCliAdapter } from "./gemini-cli.mjs";
+import { opencodeAdapter } from "./opencode.mjs";
+import { workbuddyAdapter } from "./workbuddy.mjs";
 
-export const ADAPTERS = new Map([[antigravityAdapter.id, antigravityAdapter]]);
+export const ADAPTERS = new Map([
+  [antigravityAdapter.id, antigravityAdapter],
+  [codexAdapter.id, codexAdapter],
+  [opencodeAdapter.id, opencodeAdapter],
+  [geminiCliAdapter.id, geminiCliAdapter],
+  [workbuddyAdapter.id, workbuddyAdapter],
+]);
 
 /** 這些 adapter 宣告能裝的組件名。CLI 驗證 --only／--exclude 與文件聲明守衛共用同一份，不各自重算。 */
 export function knownComponentNames(adapters = ADAPTERS.values()) {
@@ -14,7 +24,7 @@ export function getAdapters(harnessArg) {
   const out = [];
   for (const id of ids) {
     const a = ADAPTERS.get(id);
-    if (!a) return { error: `未知 harness「${id}」—— Phase 1 目前支援：${[...ADAPTERS.keys()].join(", ")}` };
+    if (!a) return { error: `未知 harness「${id}」—— 目前支援：${[...ADAPTERS.keys()].join(", ")}` };
     out.push(a);
   }
   return out;

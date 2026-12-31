@@ -40,7 +40,11 @@ process.on("exit", () => {
 function makeTempRepoCopy() {
   const copy = tmp("inst-repo-copy-");
   cpSync(join(REAL_REPO, "plugins", "memory-loop"), join(copy, "plugins", "memory-loop"), { recursive: true });
+  cpSync(join(REAL_REPO, "plugins", "project-guardrails"), join(copy, "plugins", "project-guardrails"), { recursive: true });
+  cpSync(join(REAL_REPO, "plugins", "skill-forge"), join(copy, "plugins", "skill-forge"), { recursive: true });
   cpSync(join(REAL_REPO, "skills", "cross-review"), join(copy, "skills", "cross-review"), { recursive: true });
+  cpSync(join(REAL_REPO, "skills", "doc-protocol"), join(copy, "skills", "doc-protocol"), { recursive: true });
+  cpSync(join(REAL_REPO, "subagents"), join(copy, "subagents"), { recursive: true });
   cpSync(join(REAL_REPO, "src", "shims"), join(copy, "src", "shims"), { recursive: true });
   return copy;
 }
@@ -88,7 +92,7 @@ test("沙箱全鏈（S6+R2+R4+R5+R10）：預檢衝突零孤兒 → install → 
   // 1. update 尚未安裝時回 skipped（M09/M41）
   const updUninstalled = runCliInCopy(["update", ...common], fakeRepo);
   assert.equal(updUninstalled.exitCode, 0);
-  assert.equal(updUninstalled.payload.results.length, 2);
+  assert.equal(updUninstalled.payload.results.length, 9);
   assert.ok(updUninstalled.payload.results.every((r) => r.status === "skipped"));
 
   // 2. dry-run 不寫檔
@@ -100,21 +104,21 @@ test("沙箱全鏈（S6+R2+R4+R5+R10）：預檢衝突零孤兒 → install → 
   // 3. 正式 install + doctor PASS + 已登記項重跑 install（M48）
   const inst = runCliInCopy(["install", ...common], fakeRepo);
   assert.equal(inst.exitCode, 0);
-  LINKS.push(revLink);
+  LINKS.push(revLink, join(fakeConfig, "skills", "doc-protocol"));
   assert.equal(isLink(revLink), true);
   assert.equal(runCliInCopy(["doctor", ...common], fakeRepo).exitCode, 0);
 
   // M48：已登記項重跑 plain install（不帶 --force）應成功回 updated 而非衝突，且 doctor 仍綠
   const reinst = runCliInCopy(["install", ...common], fakeRepo);
   assert.equal(reinst.exitCode, 0);
-  assert.equal(reinst.payload.results.length, 2);
+  assert.equal(reinst.payload.results.length, 9);
   assert.ok(reinst.payload.results.every((r) => r.status === "updated"));
   assert.equal(runCliInCopy(["doctor", ...common], fakeRepo).exitCode, 0);
 
   // 無改動時 plain update 判 unchanged（M03）
   const updNoop = runCliInCopy(["update", ...common], fakeRepo);
   assert.equal(updNoop.exitCode, 0);
-  assert.equal(updNoop.payload.results.length, 2);
+  assert.equal(updNoop.payload.results.length, 9);
   assert.ok(updNoop.payload.results.every((r) => r.status === "unchanged"));
 
   // 4. 實跑已安裝的 Antigravity shim（SessionStart → injectSteps）
@@ -349,10 +353,8 @@ test("N9 diff：留有舊版鎖檔時附遷移提示，沒有舊鎖檔則不多�
   const doc = JSON.parse(legacy.stdout);
   assert.deepEqual(doc.legacyLockfiles, [h.oldLock]);
   assert.match(doc.hint, /舊版 harness 鎖檔/);
-  assert.deepEqual(
-    doc.diffs.map((d) => d.state),
-    ["not-installed", "not-installed"],
-  );
+  assert.equal(doc.diffs.length, antigravityAdapter.knownComponents.length);
+  assert.ok(doc.diffs.every((d) => d.state === "not-installed"));
 });
 
 test("M1 EPERM/EBUSY 整目錄鎖定退回逐檔原子熱更新 ＋ 單檔失敗回滾 E2E", () => {
@@ -831,4 +833,138 @@ test("S3 CLI --home 覆寫環境變數 GEMINI_CONFIG_DIR ＋ G2 doctor D0 探測
     detectHost: () => ({ harness: "antigravity", status: "unknown", running: false, matchedProcesses: [], checked: false, method: "mock", error: "timeout" }),
   });
   assert.ok(docUnknown.checks.some((c) => c.code === "D0" && c.subject === "antigravity:host" && c.message.includes("unknown")));
+});
+
+test("M2 多 Harness 專案級共享安裝（antigravity+codex+opencode+gemini-cli 共享 .agents/skills；workbuddy 獨立 copy）＋全組件 shim 實跑", () => {
+  const fakeRepo = makeTempRepoCopy();
+  const scratch = tmp("inst-e2e-m2-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  const lockPath = join(fakeProj, ".agents", ".siltloop-lock.json");
+  mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+  mkdirSync(join(fakeProj, ".git"), { recursive: true });
+  mkdirSync(join(fakeProj, ".agents"), { recursive: true });
+  writeFileSync(
+    join(fakeProj, ".agents", "guardrails.json"),
+    JSON.stringify({
+      version: 1,
+      context: ["本專案禁止使用 npm install"],
+      rules: [{ tool: "run_command", pattern: "\\bnpm\\s+install\\b", action: "deny", reason: "請改用 pnpm" }],
+    }),
+  );
+
+  // 1. 同時安裝至 5 家 harness（--scope project）
+  const allHarnesses = "antigravity,codex,opencode,gemini-cli,workbuddy";
+  const inst = runCliInCopy(
+    ["install", "--harness", allHarnesses, "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(inst.exitCode, 0, JSON.stringify(inst.payload));
+
+  const sharedCross = join(fakeProj, ".agents", "skills", "cross-review");
+  const sharedDoc = join(fakeProj, ".agents", "skills", "doc-protocol");
+  const wbCross = join(fakeProj, ".workbuddy", "skills", "cross-review");
+  const wbDoc = join(fakeProj, ".workbuddy", "skills", "doc-protocol");
+  LINKS.push(sharedCross, sharedDoc);
+
+  // 共享層僅存單份目錄 Junction，4 家共享引用計數
+  assert.equal(isLink(sharedCross), true);
+  assert.equal(isLink(sharedDoc), true);
+  // workbuddy 獨立落盤於 .workbuddy/skills 且為實體 copy（非 junction）
+  assert.equal(isLink(wbCross), false);
+  assert.equal(existsSync(join(wbCross, "SKILL.md")), true);
+  assert.equal(isLink(wbDoc), false);
+  assert.equal(existsSync(join(wbDoc, "SKILL.md")), true);
+
+  // 2. doctor 針對全部 5 家 harness 全綠
+  const docAll = runCliInCopy(
+    ["doctor", "--harness", allHarnesses, "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(docAll.exitCode, 0, JSON.stringify(docAll.payload));
+  assert.equal(docAll.payload.hardFails, 0);
+
+  // 3. 實跑已安裝的 project-guardrails shim（PreToolUse 擋 CommandLine: "npm install lodash"）
+  const pgDir = join(fakeProj, ".agents", "plugins", "project-guardrails");
+  const pgRes = spawnSync(process.execPath, [join(pgDir, "shims", "antigravity-hook.mjs"), "pretooluse-guard"], {
+    cwd: pgDir,
+    input: JSON.stringify({
+      conversationId: "conv-pg",
+      workspacePaths: [fakeProj],
+      cwd: fakeProj,
+      hookEventName: "PreToolUse",
+      toolCall: { id: "tc-1", name: "run_command", args: { CommandLine: "npm install lodash" } },
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: pgDir, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(pgRes.status, 0, pgRes.stderr);
+  const pgOut = JSON.parse(pgRes.stdout);
+  assert.equal(pgOut.decision, "deny");
+  assert.match(pgOut.reason, /請改用 pnpm/);
+
+  // 4. 實跑已安裝的 skill-forge shim（Stop 首次觸發 continue，continuationActive: true 放行）
+  const sfDir = join(fakeProj, ".agents", "plugins", "skill-forge");
+  const sfDataDir = join(scratch, "sf-data");
+  const richReply =
+    "已完成 src/core/planner.mjs 與 src/adapters/codex.mjs 的整合配置，踩坑根因是 Windows 目錄連結不能用單檔 symlink，正确的是必須用目錄級 junction 並在測試驗證通過。";
+  const sfStop1 = spawnSync(process.execPath, [join(sfDir, "shims", "antigravity-hook.mjs"), "stop-skill-nudge"], {
+    cwd: sfDir,
+    input: JSON.stringify({
+      conversationId: "conv-sf-1",
+      workspacePaths: [fakeProj],
+      cwd: fakeProj,
+      hookEventName: "Stop",
+      lastAssistantMessage: richReply,
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: sfDir, PLUGIN_DATA: sfDataDir, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(sfStop1.status, 0, sfStop1.stderr);
+  const sfOut1 = JSON.parse(sfStop1.stdout);
+  assert.equal(sfOut1.decision, "continue");
+
+  const sfStop2 = spawnSync(process.execPath, [join(sfDir, "shims", "antigravity-hook.mjs"), "stop-skill-nudge"], {
+    cwd: sfDir,
+    input: JSON.stringify({
+      conversationId: "conv-sf-2",
+      workspacePaths: [fakeProj],
+      cwd: fakeProj,
+      hookEventName: "Stop",
+      continuationActive: true,
+      lastAssistantMessage: richReply,
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: sfDir, PLUGIN_DATA: sfDataDir, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(sfStop2.status, 0, sfStop2.stderr);
+  assert.deepEqual(JSON.parse(sfStop2.stdout), {}, "continuationActive: true 必須放行避免震盪");
+
+  // 5. 卸載 codex,opencode,gemini-cli：因 antigravity 仍持有引用，.agents/skills/* 必須保留
+  const un3 = runCliInCopy(
+    ["uninstall", "--harness", "codex,opencode,gemini-cli", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(un3.exitCode, 0);
+  assert.equal(isLink(sharedCross), true, "antigravity 仍引用時不可刪除共享技能連結");
+  assert.equal(isLink(sharedDoc), true);
+
+  // 6. 卸載 antigravity：引用歸零後乾淨移除 .agents/skills/*，但不影響 .workbuddy/skills/*
+  const unAgy = runCliInCopy(
+    ["uninstall", "--harness", "antigravity", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(unAgy.exitCode, 0);
+  assert.equal(isLink(sharedCross), false);
+  assert.equal(isLink(sharedDoc), false);
+  assert.equal(existsSync(join(wbCross, "SKILL.md")), true, "卸載 .agents 共享組件絕不可影響 workbuddy 實體副本");
+
+  // 7. 卸載 workbuddy：乾淨移除 .workbuddy/skills/*
+  const unWb = runCliInCopy(
+    ["uninstall", "--harness", "workbuddy", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(unWb.exitCode, 0);
+  assert.equal(existsSync(wbCross), false);
+  assert.equal(existsSync(wbDoc), false);
 });

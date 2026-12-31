@@ -136,7 +136,11 @@ export function runDoctor({
   }
   push("D1", "PASS", lockPath, `鎖檔合法（schema v${loaded.data.schemaVersion}，${loaded.data.entries.length} 條登記）`);
 
-  const entries = loaded.data.entries.filter((e) => !harness || harness === "all" || e.harness === harness);
+  const harnessSet =
+    harness && harness !== "all"
+      ? new Set(harness.split(",").map((s) => s.trim()).filter(Boolean))
+      : null;
+  const entries = loaded.data.entries.filter((e) => !harnessSet || harnessSet.has(e.harness));
 
   // R7：依每筆條目的 (harness, scope) 產生當前源計畫，確保 project scope 也能檢查 D2
   const actionsById = new Map();

@@ -1,0 +1,46 @@
+// src/adapters/codex.mjs — OpenAI Codex CLI Adapter（M2 技能層優先，共享 .agents/skills）。
+import { createSkillsAdapter } from "./skills-adapter.mjs";
+
+export const codexAdapter = createSkillsAdapter({
+  id: "codex",
+  displayName: "OpenAI Codex CLI",
+  tier: "tier1",
+  defaultConfigRel: [".codex"],
+  envKeys: ["CODEX_HOME"],
+  capabilities: {
+    plugins: false,
+    hookEvents: [
+      "SessionStart",
+      "SubagentStart",
+      "UserPromptSubmit",
+      "PreToolUse",
+      "PermissionRequest",
+      "PostToolUse",
+      "PreModelRequest",
+      "PostModelRequest",
+      "SubagentStop",
+      "Stop",
+    ],
+    hookHandlerType: "command",
+    hookProtocol: "claude_snake_json",
+    hookConfigLocation: "hooks_json",
+    hookTrustGate: true,
+    subagentFormat: "toml",
+    skills: true,
+    rulesUser: true,
+    rulesProject: true,
+    subagents: true,
+    commands: false,
+    mcp: true,
+    skillPrecedence: "workspace_first",
+    // docs/spec/adapter-skills-spec.md §2.2
+    projectSkillsDir: ".agents/skills",
+    userSkillsDir: "~/.agents/skills",
+    defaultSkillScope: "project",
+    nativeVsAgentsPrecedence: "same",
+    defaultSkillMode: "junction",
+    supportsJunction: true,
+    maxSkillDepth: 1,
+    requiresProjectTrust: false,
+  },
+});

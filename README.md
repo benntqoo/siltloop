@@ -34,9 +34,13 @@ If you previously installed components using `zcode-plugin`'s `scripts/harness.m
 2. Run `siltloop install --harness antigravity`.
 3. Verify with `siltloop doctor --harness antigravity` — it should no longer report a legacy lockfile.
 
-## Components
+## Supported Harnesses
 
-Only `memory-loop` and `cross-review` are installable today — that is what the sole adapter so far (Antigravity) offers; `siltloop list` shows the current set. The remaining components below are scheduled for M2.
+- **`antigravity`** (full bundle): 3 plugins (`memory-loop`, `project-guardrails`, `skill-forge`), 2 skills (`cross-review`, `doc-protocol`), and 4 subagents (`implementer`, `researcher`, `spec-reviewer`, `standards-reviewer`).
+- **`codex`**, **`opencode`**, **`gemini-cli`** (skills layer): share `<projectRoot>/.agents/skills/` (project scope, primary) and `~/.agents/skills/` (user scope, auxiliary) with default directory junction (`--mode copy` fallback supported). Reference-counted in `.agents/.siltloop-lock.json` so multiple harnesses share one skill target without conflicts.
+- **`workbuddy`** (skills layer): installs to native `.workbuddy/skills/` / `~/.workbuddy/skills/` with default `mode: "copy"`.
+
+## Components
 
 - **Plugins** (`plugins/`):
   - `memory-loop`: Durable project memory with inbox candidates, distillation, search, and viewer.

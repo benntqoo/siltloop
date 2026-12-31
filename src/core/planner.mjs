@@ -535,9 +535,13 @@ export function executeUninstall({
   if (loaded.error) throw new Error(loaded.error);
   let lock = loaded.data;
 
+  const harnessSet =
+    harness && harness !== "all"
+      ? new Set(harness.split(",").map((s) => s.trim()).filter(Boolean))
+      : null;
   const onlySet = only && only.length ? new Set(only) : null;
   const targets = lock.entries.filter((e) => {
-    if (harness && harness !== "all" && e.harness !== harness) return false;
+    if (harnessSet && !harnessSet.has(e.harness)) return false;
     if (scope && e.scope !== scope) return false;
     if (onlySet && !onlySet.has(e.name)) return false;
     return true;
