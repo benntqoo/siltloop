@@ -1,10 +1,10 @@
 ---
 name: prepush-ci-analogue
-description: 触发：CI 模拟、push 前验证、审查要重跑 CI、复审／修复复核、skipped 计数、Ubuntu 腿、Node 22、守卫测试有没有洞、变异、热更新／文件锁（EPERM／EBUSY）的真实句柄验证、提交历史里有没有残留、历史重写后核树等价。siltloop 的提交未 push 而要拿「GitHub CI 会不会绿」的证据，或要复审一笔修复提交时用：仓库外临时克隆里本地复现 ci.yml 三格矩阵（Windows + Node 24/22、WSL Ubuntu + Node 22），暴露跳过的测试、做变异、验证 tarball 安装态，复审时探守卫范围、沙箱走迁移路径、逐提交扫历史。
-when_to_use: 审查或实现需要「双平台 CI 全绿」的退出门槛证据而 workflow run 还不存在（提交未 push）时；或复审修复提交、要验证「修好了且没引入新问题」时；或要审含文件锁、热更新、宿主运行检测的改动，需要真实句柄而不是假 ops 的证据时。
+description: 触发：CI 模拟、push 前验证、审查要重跑 CI、复审／修复复核、skipped 计数、Ubuntu 腿、Node 22、守卫测试有没有洞、变异、Antigravity 插件／钩子／子代理产物的一方文件对照与已安装 shim 直调、热更新／文件锁（EPERM／EBUSY）的真实句柄验证、提交历史里有没有残留、历史重写后核树等价。siltloop 的提交未 push 而要拿「GitHub CI 会不会绿」的证据，或要复审一笔修复提交时用：仓库外临时克隆里本地复现 ci.yml 三格矩阵（Windows + Node 24/22、WSL Ubuntu + Node 22），暴露跳过的测试、做变异、验证 tarball 安装态，复审时探守卫范围、沙箱走迁移路径、逐提交扫历史。
+when_to_use: 审查或实现需要「双平台 CI 全绿」的退出门槛证据而 workflow run 还不存在（提交未 push）时；或复审修复提交、要验证「修好了且没引入新问题」时；或要审含文件锁、热更新、宿主运行检测的改动，需要真实句柄而不是假 ops 的证据时；或要审把插件、钩子、子代理渲染到 Antigravity 的改动，需要一方文件与已安装 shim 直调的证据时。
 metadata:
   author: agent
-  version: 1.5.0
+  version: 1.6.0
 ---
 
 # push 前的 CI 本地模拟
@@ -34,19 +34,19 @@ run 块别手抄：按步骤名从 `ci.yml` 抽出来存成脚本再跑（抽取
 
 两格 Windows 共用同一个克隆，必须**先后**跑；WSL 用自己的克隆，可以并行。变异会弄脏克隆，永远排在最后，且用单独的克隆 —— 探针如果从同一个克隆 `import` 源码，变异进行中会被带偏。
 
-## 3. 基线（2026-12-31，仅作比对用，改了测试就重测）
+## 3. 基线（2027-01-01，仅作比对用，改了测试就重测）
 
-最新基线是 M1 修复提交 `7b992d5`（2026-12-31 22:43–22:44 与 23:08 +0800；LF 克隆 98 档）。远端 `main` 已在 2026-12-31 21:08 推到 `ecfc4e3`，GitHub Actions 自此有 run —— 先查 `/actions/runs?per_page=10` 的 `head_sha` 与 `conclusion`，别再假设「从未实跑」；只有未推的提交才需要本地模拟。
+最新基线是 M2 提交 `34dcf96`（2027-01-01 01:31–01:33 +0800；LF 克隆 104 档）。远端 `main` 在 2027-01-01 核对时已推到 `e6eb99d`（M1 修复、其审查报告与上一次 skill 修订），该提交的 Actions 结果是 success；未推的是 M2 与其后的审查提交 —— 先查 `/actions/runs?per_page=10` 的 `head_sha` 与 `conclusion`，别再假设「从未实跑」；只有未推的提交才需要本地模拟。
 
 | 步骤 | Windows Node 24.15.0 | Windows Node 22.24.0 | WSL Ubuntu Node 22.24.0 |
 |---|---|---|---|
-| 语法（56 档） | exit 0 | exit 0 | exit 0 |
-| `node --test tests/*.test.mjs` | 163 / 163 / skipped 0，20.7 s | 163 / 163 / 0，19.9 s | 163 / 162 / **1**（PowerShell），1.2 s |
-| `entrypoints.test.sh` | PASS=79 FAIL=0 | PASS=79 FAIL=0 | PASS=79 FAIL=0 |
-| `check-md-links`（默认集） | 28 条可达（28 档） | 同左 | 同左 |
-| tarball 对账 | 62 档 / 182,114 bytes | 同左 | 62 档 / 182,118 bytes |
+| 语法（61 档） | exit 0 | exit 0 | exit 0 |
+| `node --test tests/*.test.mjs` | 165 / 165 / skipped 0，30.8 s | 165 / 165 / 0，30.3 s | 165 / 164 / **1**（PowerShell），1.9 s |
+| `entrypoints.test.sh`（只在 Linux 跑） | 不跑 | 不跑 | PASS=79 FAIL=0 |
+| `check-md-links`（默认集） | 28 条可达（29 档） | 同左 | 同左 |
+| tarball 对账 | 67 档 / 190,127 bytes | 同左 | 67 档 / 190,132 bytes |
 
-历史数字（依次是 M0 `16bcf11` → `cb40f1d` → M0 终审 `875dbee` → M1 `5666ab0` → M1 修复 `7b992d5`）：测试 135 → 138 → 151 → 161 → 163；连结 9 → 18 → 19 → 28 → 28；WSL 跳过 8 → 1 → 1 → 1 → 1；Windows 测试耗时 7.4 s → 20.7 s（写入前探测宿主后，e2e 每次都真的呼叫 `tasklist`，单次约 400 ms）。重写前的旧哈希（`d083722`、`dd81a12` 等）不在 `main` 上，只存在于本机 reflog，别再引用。
+历史数字（依次是 M0 `16bcf11` → `cb40f1d` → M0 终审 `875dbee` → M1 `5666ab0` → M1 修复 `7b992d5` → M2 `34dcf96`）：测试 135 → 138 → 151 → 161 → 163 → 165；连结 9 → 18 → 19 → 28 → 28 → 28；WSL 跳过 8 → 1 → 1 → 1 → 1 → 1；Windows 测试耗时 7.4 s → 20.7 s → 30.8 s（写入前探测宿主后，e2e 每次都真的呼叫 `tasklist`，单次约 400 ms；M2 的 e2e 又多了五家同装与几次 shim 实跑）。重写前的旧哈希（`d083722`、`dd81a12` 等）不在 `main` 上，只存在于本机 reflog，别再引用。
 
 ## 4. 看跳过，不只看绿
 
@@ -104,6 +104,12 @@ M0 时 `tests/entrypoints.test.mjs` 的 7 条跨侧 Python 用例只认**家目�
 - **探针的「受害者」先对安装态选。** adapter 渲染出的档集不等于来源档集（memory-loop 来源里有 README.md，渲染出的那 11 档没有）；按来源目录挑档会读到 ENOENT。
 - **持住方的共享模式决定后果。** Node `openSync` 的句柄允许删除：暂存夹清得掉、备份还原得了；PowerShell `FileShare.Read` 的不许删：暂存夹清不掉或备份还原不了。两种都要跑 —— 退路在「清不掉／还原不了」时的表现才是该报的。
 - **里程碑提交对三份规格。** 本仓 `docs/spec/adapter-skills-spec.md` §3 只是摘要；里程碑表与退出闸门在来源仓迁移计划 §5；硬要求细则在来源仓 `MULTI_HARNESS_INSTALLER_SPEC.md` §8.1。摘要里看不到 `swapStrategy`、`hostRunning` 这些字段名，任务单也可能漏列闸门。
+- **审「渲染到 Antigravity」的产物（插件、钩子、子代理）先对一方文件，再喂合成载荷。** 本机 Antigravity 随附的文件在 `~/.gemini/antigravity/builtin/skills/`：`agy-customizations/docs/hooks.md`（事件表、载荷与输出契约）、`docs/plugins.md`（插件布局）、`migrate-agent-settings/SKILL.md`（子代理前言与工具名映射）。M2 审查里三处「产物与一方文件对不上」都是读它读出来的，合成载荷喂不出来：`SessionStart` 不吃 matcher、Stop 输入没有 `lastAssistantMessage`、子代理要 `subagent: true` 加 `mainAgent: false`。真实宿主那一层主审验不了，照实记未验证。
+- **Antigravity 有两套工具名词汇，别拿一套否定另一套。** PreToolUse 载荷的 `toolCall.name` 是 step type 名（`run_command`，matcher 范例 `view_file`）；子代理 `tools:` 用 `read_file`／`edit_file`／`write_file`。第一方 `firebase` 插件的子代理用的是前一套写法，别据此判新名字错了（M2 审查撤回过一次）。
+- **shim 只转参数名不转工具名，守卫按工具名比对。** 规则写 `tool: "Bash"` 时，Antigravity 形态的载荷（`run_command`）回 `{}`。审 shim 时用**文件教的规则格式**喂一次，别用夹具改写成宿主工具名的写法。
+- **经「已安装的」shim 直调，别只读码。** 沙箱装好后 `node <插件>/shims/antigravity-hook.mjs <钩子>`，stdin 喂 camelCase 载荷，环境给 `PLUGIN_ROOT=<插件>`、`PLUGIN_TELEMETRY=off`、`PLUGIN_DATA=<沙箱>`；输出看 `decision` 与 `injectSteps`。Stop 与 SessionStart 的 `reason`／`systemMessage` 要读出声 —— M2 的提示把落点指向 `.zcode/skills`，只断言 `decision` 的话是绿的。
+- **夹具自己喂的输入守不住契约。** E2E 手喂 `lastAssistantMessage`、把规则写成 `run_command`，两边都是绿的。每条新测试配变异（M2 审查 8 个变异里 5 个全绿：doctor 的多 harness 筛选、子代理契约检查、copy 默认却 junction 的 WARN、codex 的 precedence、D-SK1 注记）；断言还可能被别处满足 —— `\.agents\/skills\/` 连前言 description 都算。
+- **共享层用真实 CLI 验发现。** `OPENCODE_CONFIG_DIR=<隔离目录> opencode debug skill --pure`（cwd 为沙箱专案）与 `CODEX_HOME=<隔离目录> codex debug prompt-input`（看 `<skills_instructions>`）；隔离目录要先建，否则两个都直接报错。这两个 debug 子命令不改设置，但会照常写自己的日志。
 
 ## 7. tarball 安装态
 
@@ -151,6 +157,12 @@ npm install -g --prefix "$TMP/npm-global" --no-audit --no-fund "$TMP/pack/siltlo
 - **`tests/hook-fail-open.test.mjs` 的生产遥测守卫在本机会误红**：它比对 `~/.zcode/hooks/plugin-telemetry.jsonl` 前后大小，而正在运行的 ZCode 会话自己的钩子会往那个档写（有一轮多了 101 bytes）。只有它一条失败就重跑；跑变异的二十秒窗口里少做会触发钩子的操作。Node 24 的 spec 报告器里失败标记是 `✖`，筛失败用例别只认 TAP 的 `not ok`。
 - **探针自己组的 env 要先删再合并**：`runCli` 若先 `{ ...process.env, ...env }` 再 `delete`，会把探针设的环境变量也删掉，10 个案例全变成「没有环境变量」而且看起来合理。预期里放一条「应该选环境变量」的对照组，先看它。
 - **查简体字**：PowerShell `Microsoft.VisualBasic.Strings.StrConv(字, TraditionalChinese, 2052)` 逐字比对，结果写 UTF-8 文件再 Read（直接印到控制台会乱码）；emoji、`台`、`−`、上下标数字是误报。本机 `grep -o -E` 带中文再加 `.{0,n}` 会报 complexity limits，取上下文改用 node。
+- **对照组失败就直接退出，别接着印结果**：`createHash("sha256", s, "hex")` 的第三参不是 digest 编码，digest 不是字符串 → 对照组失败，后面的「0 命中」是假绿。要写 `createHash("sha256").update(s).digest("hex")`。
+- **`node --test` 的输出格式跟着 TTY 走**：Windows 重定向是 spec 报告器（`ℹ tests`），WSL 里重定向却是 TAP（`# tests`、`ok N - 名字 # SKIP …`）。筛 skipped 用例两种都要认。
+- **`cp -r` 给多个来源时目标目录必须先存在**，否则 `cp: target … is not a directory`。
+- **在 Git Bash 里用 `sed` 遮蔽含反斜杠的 Windows 路径容易把式子写坏**（`unterminated 's' command`），整段输出跟着丢；要替换就用 node 读档改字串。
+- **变异脚本里的「渲染检查」别塞进 `execSync` 的 shell 字串**：跳脱写坏后脚本在跑到测试前就中止，什么结果都没有。要在脚本内直接 `import` 克隆里的模块来渲染。
+- **`git rev-list --short A..B` 不是数笔数的写法**（会印 usage），用 `git rev-list --count A..B`。
 
 ## 9. 收尾
 
