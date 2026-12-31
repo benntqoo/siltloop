@@ -227,10 +227,39 @@ test("M1 adapter 動態探測（detect / probeTrace）：cli_flag > env > defaul
   assert.equal(dEnv.configRoot, envCfg);
   assert.ok(dEnv.probeTrace.some((p) => p.source === "env" && p.selected === true));
 
-  // 5. 顯式 --config-root（cli_flag）最高優先級
+  // 5. 顯式 --home（homeExplicit=true）優先於環境變數（S3）
+  const dHomeExplicit = antigravityAdapter.detect({
+    homeDir: fakeHome,
+    homeExplicit: true,
+    env: { GEMINI_CONFIG_DIR: envCfg },
+  });
+  assert.equal(dHomeExplicit.resolvedFrom, "cli_home");
+  assert.equal(dHomeExplicit.configRoot, join(fakeHome, ".gemini", "config"));
+
+  // 6. 環境變數指向不存在目錄且家目錄無 config 時，detect 與 plan 統一回落預設家目錄（S3）
+  const emptyHome = join(scratch, "empty-home");
+  mkdirSync(emptyHome, { recursive: true });
+  const missingEnvDir = join(scratch, "no-such-env-dir");
+  const dMissingEnv = antigravityAdapter.detect({
+    homeDir: emptyHome,
+    env: { GEMINI_CONFIG_DIR: missingEnvDir },
+  });
+  assert.equal(dMissingEnv.resolvedFrom, "default_home_missing");
+  assert.equal(dMissingEnv.configRoot, join(emptyHome, ".gemini", "config"));
+  const pMissingEnv = antigravityAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "user",
+    only: ["memory-loop"],
+    homeDir: emptyHome,
+    env: { GEMINI_CONFIG_DIR: missingEnvDir },
+  });
+  assert.equal(pMissingEnv[0].targetPath, join(dMissingEnv.configRoot, "plugins", "memory-loop"));
+
+  // 7. 顯式 --config-root（cli_flag）最高優先級
   mkdirSync(cliCfg, { recursive: true });
   const dCli = antigravityAdapter.detect({
     homeDir: fakeHome,
+    homeExplicit: true,
     configRoot: cliCfg,
     env: { ANTIGRAVITY_CONFIG_ROOT: envCfg },
     projectRoot: scratch,

@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ADAPTERS, getAdapters, knownComponentNames } from "./adapters/index.mjs";
 import { runDoctor } from "./core/doctor.mjs";
+import { detectRunningHost } from "./core/host-detect.mjs";
 import { LEGACY_LOCK_HINT, defaultLockPath, findLegacyLockfiles } from "./core/lockfile.mjs";
 import { ConflictError, computeDiff, executeActions, executeUninstall } from "./core/planner.mjs";
 
@@ -34,6 +35,7 @@ export function parseCliArgs(argv) {
     exclude: null,
     root: process.cwd(),
     home: homedir(),
+    homeExplicit: false,
     configRoot: null,
     lock: null,
     dryRun: false,
@@ -71,8 +73,10 @@ export function parseCliArgs(argv) {
       else if (a === "--only") opts.only = val.split(",").map((s) => s.trim()).filter(Boolean);
       else if (a === "--exclude") opts.exclude = val.split(",").map((s) => s.trim()).filter(Boolean);
       else if (a === "--root") opts.root = resolve(val);
-      else if (a === "--home") opts.home = resolve(val);
-      else if (a === "--config-root") opts.configRoot = resolve(val);
+      else if (a === "--home") {
+        opts.home = resolve(val);
+        opts.homeExplicit = true;
+      } else if (a === "--config-root") opts.configRoot = resolve(val);
       else if (a === "--lock") opts.lock = resolve(val);
       continue;
     }
@@ -105,21 +109,29 @@ export function runCli(argv, { repoRoot = REPO_ROOT } = {}) {
   if (opts.error) return { exitCode: 2, payload: { error: opts.error } };
 
   const lockPath = opts.lock ?? defaultLockPath({ scope: opts.scope, homeDir: opts.home, projectRoot: opts.root });
-  const envOpts = { homeDir: opts.home, configRoot: opts.configRoot, projectRoot: opts.root };
+  const envOpts = { homeDir: opts.home, homeExplicit: opts.homeExplicit, configRoot: opts.configRoot, projectRoot: opts.root };
 
   if (opts.cmd === "list") {
-    const detected = [...ADAPTERS.values()].map((a) => ({
-      ...a.detect(envOpts),
-      tier: a.tier,
-      capabilities: a.capabilities,
-      components: a.plan({ repoRoot, scope: opts.scope, mode: opts.mode, ...envOpts }).map((x) => ({
-        kind: x.kind,
-        name: x.name,
-        version: x.version,
-        mode: x.mode,
-        degraded: x.degraded,
-      })),
-    }));
+    const detected = [...ADAPTERS.values()].map((a) => {
+      const hs = detectRunningHost(a.id);
+      return {
+        ...a.detect(envOpts),
+        tier: a.tier,
+        capabilities: a.capabilities,
+        hostRunning: {
+          running: hs.running,
+          status: hs.status,
+          processes: hs.matchedProcesses,
+        },
+        components: a.plan({ repoRoot, scope: opts.scope, mode: opts.mode, ...envOpts }).map((x) => ({
+          kind: x.kind,
+          name: x.name,
+          version: x.version,
+          mode: x.mode,
+          degraded: x.degraded,
+        })),
+      };
+    });
     return { exitCode: 0, payload: { cmd: "list", repoRoot, lockPath, harnesses: detected } };
   }
 
@@ -155,7 +167,14 @@ export function runCli(argv, { repoRoot = REPO_ROOT } = {}) {
       });
       return { exitCode: 0, payload: { cmd: "uninstall", ...out } };
     } catch (err) {
-      return { exitCode: 1, payload: { error: String(err?.message ?? err) } };
+      return {
+        exitCode: 1,
+        payload: {
+          error: String(err?.message ?? err),
+          ...(err?.code ? { code: err.code } : {}),
+          ...(err?.hostRunning ? { hostRunning: err.hostRunning } : {}),
+        },
+      };
     }
   }
 
@@ -183,7 +202,14 @@ export function runCli(argv, { repoRoot = REPO_ROOT } = {}) {
         payload: { cmd: "diff", lockPath, diffs, ...(legacyLockfiles.length ? { legacyLockfiles, hint: LEGACY_LOCK_HINT } : {}) },
       };
     } catch (err) {
-      return { exitCode: 1, payload: { error: String(err?.message ?? err) } };
+      return {
+        exitCode: 1,
+        payload: {
+          error: String(err?.message ?? err),
+          ...(err?.code ? { code: err.code } : {}),
+          ...(err?.hostRunning ? { hostRunning: err.hostRunning } : {}),
+        },
+      };
     }
   }
 
@@ -198,7 +224,15 @@ export function runCli(argv, { repoRoot = REPO_ROOT } = {}) {
     return { exitCode: 0, payload: { cmd: opts.cmd, ...out } };
   } catch (err) {
     if (err instanceof ConflictError) return { exitCode: 3, payload: { error: err.message, code: err.code } };
-    return { exitCode: 1, payload: { error: String(err?.message ?? err) } };
+    return {
+      exitCode: 1,
+      payload: {
+        error: String(err?.message ?? err),
+        ...(err?.code ? { code: err.code } : {}),
+        ...(err?.hostRunning ? { hostRunning: err.hostRunning } : {}),
+        ...(typeof err?.rolledBack === "boolean" ? { rolledBack: err.rolledBack } : {}),
+      },
+    };
   }
 }
 
@@ -211,7 +245,12 @@ function printHuman(res) {
   if (p.cmd === "list") {
     for (const h of p.harnesses) {
       const from = h.resolvedFrom ? ` from=${h.resolvedFrom}` : "";
-      console.log(`[${h.id}] installed=${h.installed} root=${h.configRoot}${from}`);
+      const hostInfo = h.hostRunning
+        ? h.hostRunning.running
+          ? ` host=running(${h.hostRunning.processes.join(",")})`
+          : ` host=${h.hostRunning.status}`
+        : "";
+      console.log(`[${h.id}] installed=${h.installed} root=${h.configRoot}${from}${hostInfo}`);
       for (const c of h.components) {
         console.log(`  - ${c.kind}:${c.name}@${c.version} (${c.mode})${c.degraded.length ? ` [DEGRADED: ${c.degraded.join("; ")}]` : ""}`);
       }
@@ -236,13 +275,22 @@ function printHuman(res) {
     return;
   }
   console.log(`[${p.cmd}]${p.dryRun ? " (DRY-RUN)" : ""} lock=${p.lockPath}`);
+  if (p.hostRunning?.running) {
+    console.log(
+      `  ℹ️ 宿主運行中（${p.hostRunning.processes.join(", ")}）—— 如遇鎖定將啟用 per-file-atomic 逐檔原子熱更新；鉤子變更將於重開會話後生效`,
+    );
+  }
   for (const r of p.results ?? []) {
     const tags = [
-      ...(r.hotUpdated ? ["HOT-UPDATE"] : []),
+      ...(r.swapStrategy === "per-file-atomic"
+        ? [`per-file-atomic${r.degradeReason ? `: ${r.degradeReason}` : ""}`]
+        : r.swapStrategy === "directory-atomic"
+          ? ["directory-atomic"]
+          : []),
       ...(r.sharedRefCount > 1 ? [`SHARED refs=${r.sharedRefCount}`] : []),
       ...(r.retainedByRefs > 0 ? [`RETAINED refs=${r.retainedByRefs}`] : []),
     ];
-    const tagStr = tags.length ? ` [${tags.join(" ")}]` : "";
+    const tagStr = tags.length ? ` [${tags.join(" | ")}]` : "";
     console.log(`  - ${r.status.padEnd(15)} ${r.id} (${r.mode ?? "-"}) → ${r.targetPath ?? ""}${tagStr}`);
     if (r.degraded?.length) console.log(`      DEGRADED: ${r.degraded.join("；")}`);
   }

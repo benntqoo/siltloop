@@ -84,10 +84,12 @@ export function runDoctor({
         "D0",
         "INFO",
         `${adapter.id}:host`,
-        `宿主進程運行中（${hs.matchedProcesses.join(", ")}）—— 更新將自動啟用 EPERM/EBUSY 逐檔原子熱更新`,
+        `宿主進程運行中（${hs.matchedProcesses.join(", ")}）—— 更新遇鎖定時將啟用 per-file-atomic 逐檔原子熱更新`,
       );
     } else if (hs.checked) {
       push("D0", "INFO", `${adapter.id}:host`, `未偵測到宿主運行中（${hs.method}）`);
+    } else {
+      push("D0", "INFO", `${adapter.id}:host`, `宿主進程狀態未知（unknown：${hs.error ?? hs.method}）`);
     }
   }
   const pathsSummary = { repoRoot, lockPath, harnesses: detections };

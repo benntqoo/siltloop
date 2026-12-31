@@ -132,17 +132,27 @@ export const antigravityAdapter = {
     requiresProjectTrust: false,
   },
 
-  detect({ homeDir = homedir(), configRoot = null, env = process.env, projectRoot = null } = {}) {
+  detect({ homeDir = homedir(), homeExplicit = false, configRoot = null, env = process.env, projectRoot = null } = {}) {
     const probeTrace = [];
     let selectedRoot = null;
     let resolvedFrom = null;
 
+    // S3 優先序（§8.1-3）：1. --config-root > 2. 顯式 --home > 3. 環境變數（僅存在時採用）> 4. 預設家目錄 > 5. fallback
     if (configRoot) {
       const p = resolve(configRoot);
       const exists = existsSync(p);
       probeTrace.push({ source: "cli_flag", path: p, exists, selected: true });
       selectedRoot = p;
       resolvedFrom = "cli_flag";
+    }
+
+    const defaultConfig = join(homeDir, ".gemini", "config");
+    const defaultExists = existsSync(defaultConfig);
+
+    if (!selectedRoot && homeExplicit) {
+      probeTrace.push({ source: "cli_home", path: defaultConfig, exists: defaultExists, selected: true });
+      selectedRoot = defaultConfig;
+      resolvedFrom = "cli_home";
     }
 
     const envRoot = env?.ANTIGRAVITY_CONFIG_ROOT || env?.GEMINI_CONFIG_DIR || null;
@@ -156,6 +166,7 @@ export const antigravityAdapter = {
         path: p,
         exists,
         selected,
+        ...(!exists ? { note: "env path does not exist, falling back to default_home" } : {}),
       });
       if (selected) {
         selectedRoot = p;
@@ -163,13 +174,13 @@ export const antigravityAdapter = {
       }
     }
 
-    const defaultConfig = join(homeDir, ".gemini", "config");
-    const defaultExists = existsSync(defaultConfig);
-    const selectDefault = !selectedRoot && defaultExists;
-    probeTrace.push({ source: "default_home", path: defaultConfig, exists: defaultExists, selected: selectDefault });
-    if (selectDefault) {
-      selectedRoot = defaultConfig;
-      resolvedFrom = "default_home";
+    if (!homeExplicit) {
+      const selectDefault = !selectedRoot && defaultExists;
+      probeTrace.push({ source: "default_home", path: defaultConfig, exists: defaultExists, selected: selectDefault });
+      if (selectDefault) {
+        selectedRoot = defaultConfig;
+        resolvedFrom = "default_home";
+      }
     }
 
     const fallbackAgy = join(homeDir, ".gemini", "antigravity");
@@ -183,8 +194,9 @@ export const antigravityAdapter = {
     });
 
     if (!selectedRoot) {
-      selectedRoot = envRoot ? resolve(envRoot) : defaultConfig;
-      resolvedFrom = envRoot ? "env_missing" : "default_home_missing";
+      // S3：環境變數指向不存在目錄時，顯示根與安裝根統一回落至預設家目錄，避免 list 與 plan 不一致
+      selectedRoot = defaultConfig;
+      resolvedFrom = "default_home_missing";
     }
 
     const installed = existsSync(selectedRoot) || (!configRoot && fallbackExists);
@@ -218,11 +230,12 @@ export const antigravityAdapter = {
     only = null,
     exclude = null,
     homeDir = homedir(),
+    homeExplicit = false,
     configRoot = null,
     env = process.env,
     projectRoot = process.cwd(),
   }) {
-    const detected = this.detect({ homeDir, configRoot, env, projectRoot });
+    const detected = this.detect({ homeDir, homeExplicit, configRoot, env, projectRoot });
     const effectiveConfigRoot = configRoot ?? (detected.resolvedFrom === "env" ? detected.configRoot : null);
     const baseRoot =
       scope === "project" ? join(projectRoot, ".agents") : effectiveConfigRoot ?? join(homeDir, ".gemini", "config");
@@ -270,9 +283,9 @@ export const antigravityAdapter = {
     return actions;
   },
 
-  checkContract({ homeDir = homedir(), configRoot = null, env = process.env } = {}, entries = []) {
+  checkContract({ homeDir = homedir(), homeExplicit = false, configRoot = null, env = process.env } = {}, entries = []) {
     const checks = [];
-    const root = this.detect({ homeDir, configRoot, env }).configRoot;
+    const root = this.detect({ homeDir, homeExplicit, configRoot, env }).configRoot;
     const cfgPath = join(root, "config.json");
     if (existsSync(cfgPath)) {
       try {

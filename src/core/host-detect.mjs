@@ -68,6 +68,7 @@ export function detectRunningHost(
   if (patterns.length === 0) {
     return {
       harness: harnessId,
+      status: "unknown",
       running: false,
       matchedProcesses: [],
       checked: false,
@@ -78,6 +79,7 @@ export function detectRunningHost(
   if (!probed || !probed.ok) {
     return {
       harness: harnessId,
+      status: "unknown",
       running: false,
       matchedProcesses: [],
       checked: false,
@@ -96,11 +98,50 @@ export function detectRunningHost(
       }
     }
   }
+  const running = matched.length > 0;
   return {
     harness: harnessId,
-    running: matched.length > 0,
+    status: running ? "running" : "stopped",
+    running,
     matchedProcesses: matched,
     checked: true,
     method: probed.method ?? "custom",
+  };
+}
+
+/** 彙整多個 harness 的宿主運行狀態，供 install/update/uninstall 寫盤前評估與輸出使用。 */
+export function summarizeHostRunning(harnessIds, { detectHost = detectRunningHost } = {}) {
+  const uniqueIds = [...new Set((harnessIds ?? []).filter(Boolean))];
+  const byHarness = {};
+  const processes = [];
+  const seenProc = new Set();
+  let anyRunning = false;
+  let anyUnknown = false;
+
+  for (const id of uniqueIds) {
+    const hs = detectHost(id);
+    byHarness[id] = hs;
+    if (hs.running) {
+      anyRunning = true;
+      for (const p of hs.matchedProcesses ?? []) {
+        const key = p.toLowerCase();
+        if (!seenProc.has(key)) {
+          seenProc.add(key);
+          processes.push(p);
+        }
+      }
+    } else if (!hs.checked || hs.status === "unknown") {
+      anyUnknown = true;
+    }
+  }
+
+  const status = anyRunning ? "running" : anyUnknown || uniqueIds.length === 0 ? "unknown" : "stopped";
+  const strategy = anyRunning ? "per-file-atomic-fallback" : "directory-atomic";
+  return {
+    running: anyRunning,
+    status,
+    processes,
+    strategy,
+    byHarness,
   };
 }

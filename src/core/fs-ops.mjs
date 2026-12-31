@@ -17,6 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
+import { codePointSort } from "./hash.mjs";
 
 /** 原子寫檔：先寫 .tmp.<pid> 再 rename，避免半截檔。 */
 export function atomicWriteFile(filePath, content) {
@@ -199,7 +200,7 @@ export function hotUpdateDirectoryFiles({ targetDir, files, prevOwnedFiles = [],
     throw new Error(`拒絕熱更新：目標根目錄本身是符號連結／junction（${targetDir}）`);
   }
   const base = resolve(targetDir);
-  const nextKeys = Object.keys(files ?? {}).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const nextKeys = Object.keys(files ?? {}).sort(codePointSort);
   const nextSet = new Set(nextKeys);
 
   const nextTargets = [];
@@ -218,6 +219,8 @@ export function hotUpdateDirectoryFiles({ targetDir, files, prevOwnedFiles = [],
   const doWriteFile = ops.writeFileSync ?? writeFileSync;
   const doRename = ops.renameSync ?? renameSync;
   const doUnlink = ops.unlinkSync ?? unlinkSync;
+  const doRollbackWrite = ops.rollbackWriteFileSync ?? writeFileSync;
+  const doRollbackRename = ops.rollbackRenameSync ?? renameSync;
 
   const journal = [];
   const updatedFiles = [];
@@ -234,7 +237,13 @@ export function hotUpdateDirectoryFiles({ targetDir, files, prevOwnedFiles = [],
 
       let existed = false;
       let prevBuf = null;
-      if (existsSync(abs) && !isLink(abs)) {
+      let wasLink = false;
+      let prevLinkTarget = null;
+      if (isLink(abs)) {
+        existed = true;
+        wasLink = true;
+        prevLinkTarget = rawLinkTarget(abs);
+      } else if (existsSync(abs)) {
         existed = true;
         prevBuf = readFileSync(abs);
         if (prevBuf.equals(nextBuf)) {
@@ -249,18 +258,20 @@ export function hotUpdateDirectoryFiles({ targetDir, files, prevOwnedFiles = [],
       doWriteFile(tmp, nextBuf);
       doRename(tmp, abs);
       activeTmp = null;
-      journal.push({ rel, abs, existed, prevBuf });
+      journal.push({ rel, abs, existed, prevBuf, wasLink, prevLinkTarget });
       updatedFiles.push(rel);
     }
 
     for (const { rel, abs } of staleTargets) {
       if (isLink(abs)) {
+        const prevLinkTarget = rawLinkTarget(abs);
         removeLinkOnly(abs);
+        journal.push({ rel, abs, existed: true, prevBuf: null, wasLink: true, prevLinkTarget });
         removedStale.push(rel);
       } else if (existsSync(abs)) {
         const prevBuf = readFileSync(abs);
         doUnlink(abs);
-        journal.push({ rel, abs, existed: true, prevBuf });
+        journal.push({ rel, abs, existed: true, prevBuf, wasLink: false, prevLinkTarget: null });
         removedStale.push(rel);
       }
     }
@@ -280,29 +291,39 @@ export function hotUpdateDirectoryFiles({ targetDir, files, prevOwnedFiles = [],
       } catch {}
     }
     const createdAbs = [];
+    const rollbackFailures = [];
     for (let i = journal.length - 1; i >= 0; i--) {
       const item = journal[i];
       try {
         if (item.existed) {
           mkdirSync(dirname(item.abs), { recursive: true });
-          const rbTmp = `${item.abs}.rb.${process.pid}.${Date.now()}.${i}`;
-          try {
-            writeFileSync(rbTmp, item.prevBuf);
-            renameSync(rbTmp, item.abs);
-          } catch {
+          if (item.wasLink && item.prevLinkTarget) {
+            if (isLink(item.abs)) removeLinkOnly(item.abs);
+            else if (existsSync(item.abs)) rmSync(item.abs, { force: true });
+            symlinkSync(item.prevLinkTarget, item.abs);
+          } else {
+            const rbTmp = `${item.abs}.rb.${process.pid}.${Date.now()}.${i}`;
             try {
-              if (existsSync(rbTmp)) rmSync(rbTmp, { force: true });
-            } catch {}
-            writeFileSync(item.abs, item.prevBuf);
+              doRollbackWrite(rbTmp, item.prevBuf);
+              doRollbackRename(rbTmp, item.abs);
+            } catch {
+              try {
+                if (existsSync(rbTmp)) rmSync(rbTmp, { force: true });
+              } catch {}
+              doRollbackWrite(item.abs, item.prevBuf);
+            }
           }
         } else {
           if (existsSync(item.abs)) rmSync(item.abs, { force: true });
           createdAbs.push(item.abs);
         }
-      } catch {}
+      } catch (rbErr) {
+        rollbackFailures.push({ rel: item.rel, path: item.abs, error: String(rbErr?.message ?? rbErr) });
+      }
     }
     if (createdAbs.length > 0) pruneEmptyParents(base, createdAbs);
-    err.rolledBack = true;
+    err.rolledBack = rollbackFailures.length === 0;
+    err.rollbackFailures = rollbackFailures;
     throw err;
   }
 }

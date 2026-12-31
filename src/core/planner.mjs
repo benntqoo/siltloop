@@ -13,7 +13,7 @@ import {
   resolveLinkTarget,
 } from "./fs-ops.mjs";
 import { codePointSort, hashDirectory, hashFileMap, walkRelativeFiles } from "./hash.mjs";
-import { isLockError } from "./host-detect.mjs";
+import { detectRunningHost, isLockError, summarizeHostRunning } from "./host-detect.mjs";
 import {
   LEGACY_LOCK_HINT,
   countTargetRefs,
@@ -118,8 +118,49 @@ export function planSkillAction({
   return act;
 }
 
+/**
+ * S1：共享技能相容性判定 —— 必須同 kind("skill")、同名、同模式（junction/copy），
+ * 且 junction 指向同一來源、copy 擁有相同 sourceSha256 與 renderedSha256。
+ */
+function isPeerCompatibleWithAction(act, peer) {
+  if (act.kind !== "skill" || peer.kind !== "skill" || peer.name !== act.name) return false;
+  if (peer.mode !== act.mode) return false;
+  if (act.mode === "junction") {
+    return Boolean(peer.linkTarget && act.linkTarget && samePath(peer.linkTarget, act.linkTarget));
+  }
+  return peer.sourceSha256 === act.sourceSha256 && peer.renderedSha256 === act.renderedSha256;
+}
+
 function isSharedSkillCompatible(act, peers) {
-  return act.kind === "skill" && peers.length > 0 && peers.every((p) => p.kind === "skill" && p.name === act.name);
+  return peers.length > 0 && peers.every((p) => isPeerCompatibleWithAction(act, p));
+}
+
+function describePeerMismatch(act, peers) {
+  const first = peers[0];
+  const owners = peers.map((p) => `${p.harness}(${p.mode})`).join(", ");
+  if (first.mode !== act.mode) {
+    return `共享技能目標已被 ${owners} 佔用，模式不一致（既有 ${first.mode} vs 本次 ${act.mode}）；請統一 --mode 或先卸載既有引用：${act.targetPath}`;
+  }
+  return `共享技能目標已被 ${owners} 佔用，來源或內容不一致；請統一真源或先卸載既有引用：${act.targetPath}`;
+}
+
+function wrapLockFailure(err, hostRunning, phase = "熱更新") {
+  const procStr = hostRunning?.processes?.length ? `（${hostRunning.processes.join(", ")}）` : "";
+  const rbNote =
+    err.rolledBack === true
+      ? "已完整回滾，原安裝態未受損。"
+      : err.rolledBack === false
+        ? `警告：部分檔案回滾失敗（${(err.rollbackFailures ?? []).map((f) => f.rel).join(", ")}），請執行 siltloop doctor 檢查。`
+        : "原安裝態未變。";
+  const msg = hostRunning?.running
+    ? `目標宿主運行中${procStr}且檔案被鎖定（${err.code}），無法完成${phase}；請先關閉宿主進程後再重試。${rbNote}`
+    : `目標檔案被鎖定（${err.code}），無法完成${phase}；請確認沒有程式佔用該目錄後再重試。${rbNote}`;
+  const wrapped = new Error(msg, { cause: err });
+  wrapped.code = err.code;
+  wrapped.rolledBack = err.rolledBack;
+  wrapped.rollbackFailures = err.rollbackFailures;
+  wrapped.hostRunning = hostRunning;
+  return wrapped;
 }
 
 function isInstallDrifted(prev) {
@@ -195,11 +236,17 @@ function collidesWithPlannedFile(rel, nextSet) {
 /** 執行單一或多個計畫動作（install / update 共用）。 */
 export function executeActions(
   actions,
-  { lockPath, sourceRepo, dryRun = false, force = false, updateOnly = false, fsOps = {} },
+  { lockPath, sourceRepo, dryRun = false, force = false, updateOnly = false, fsOps = {}, detectHost = detectRunningHost },
 ) {
   const loaded = readLockfile(lockPath, sourceRepo);
   if (loaded.error) throw new Error(loaded.error);
   let lock = loaded.data;
+
+  // S2（§8.1-1）：寫盤前查詢目標宿主進程運行狀態
+  const hostRunning = summarizeHostRunning(
+    actions.map((a) => a.harness),
+    { detectHost },
+  );
 
   // R2：交易式唯讀預檢 —— 先掃完全部動作再動手寫任何檔案，確保 exit 3 零孤兒副作用
   const prepared = [];
@@ -228,18 +275,29 @@ export function executeActions(
 
     const normTarget = normalizeTargetPath(act.targetPath);
     const lockPeers = findEntriesByTargetPath(lock, act.targetPath).filter((e) => e.id !== id);
-    const batchPeer = batchTargets.get(normTarget);
-    const sharedWithLock = isSharedSkillCompatible(act, lockPeers);
-    const sharedWithBatch = Boolean(
-      batchPeer && act.kind === "skill" && batchPeer.kind === "skill" && batchPeer.name === act.name,
-    );
-    const isShared = sharedWithLock || sharedWithBatch;
+    const batchPeer = batchTargets.get(normTarget) ?? null;
+    const allPeers = [...lockPeers, ...(batchPeer ? [batchPeer] : [])];
 
+    // S1：若有共享引用但模式或來源不一致，立即在預檢階段拒絕，絕不破壞既有安裝
+    if (allPeers.length > 0 && !isSharedSkillCompatible(act, allPeers)) {
+      throw new ConflictError(describePeerMismatch(act, allPeers));
+    }
+
+    const isShared = allPeers.length > 0 && isSharedSkillCompatible(act, allPeers);
     const targetExists = existsSync(act.targetPath) || isLink(act.targetPath);
     if (targetExists && !prev && !force && !isShared) {
       // 衝突又留有舊版鎖檔：多半是舊 harness 裝的 —— 提示先遷移，而不是讓人習慣性地 --force 硬蓋。
       const legacyHint = findLegacyLockfiles(lockPath).length ? `；${LEGACY_LOCK_HINT}` : "";
       throw new ConflictError(`目標位置已存在且未登記於鎖檔（請確認或加 --force${legacyHint}）：${act.targetPath}`);
+    }
+    if (isShared && !prev && !force && targetExists) {
+      // 共享目標在磁碟上的實際形態也必須與本次模式一致
+      if (act.mode === "junction" && !isLink(act.targetPath)) {
+        throw new ConflictError(`共享目標磁碟形態為實體目錄而非連結，無法以 junction 共享：${act.targetPath}`);
+      }
+      if (act.mode === "copy" && isLink(act.targetPath)) {
+        throw new ConflictError(`共享目標磁碟形態為連結而非實體目錄，無法以 copy 共享：${act.targetPath}`);
+      }
     }
     if (act.mode === "junction" && !existsSync(act.linkTarget)) {
       throw new Error(`連結目標源目錄不存在：${act.linkTarget}`);
@@ -247,7 +305,15 @@ export function executeActions(
     if (act.mode === "junction" && prev && prev.mode === "copy" && hasUnownedFiles(act.targetPath, prev.ownedFiles) && !force) {
       throw new ConflictError(`目標目錄含未登記檔案，無法從 copy 切換為 junction（請先移走或加 --force）：${act.targetPath}`);
     }
-    batchTargets.set(normTarget, { kind: act.kind, name: act.name, id });
+    batchTargets.set(normTarget, {
+      harness: act.harness,
+      kind: act.kind,
+      name: act.name,
+      mode: act.mode,
+      linkTarget: act.linkTarget,
+      sourceSha256: act.sourceSha256,
+      renderedSha256: act.renderedSha256,
+    });
     prepared.push({ act, id, prev, isShared, skipStatus: null });
   }
 
@@ -331,8 +397,9 @@ export function executeActions(
       continue;
     }
 
-    // R4 + N1 + M1：copy 模式先暫存驗證；若共享目標已存在且雜湊完全一致可直接復用；
-    // 否則優先整目錄原子切換，遇 EPERM/EBUSY 鎖定自動退回逐檔原子熱更新（含單檔失敗回滾）。
+    // R4 + N1 + M1/S4：copy 模式先暫存驗證，並把目標目錄內的未登記使用者檔（含 .git / node_modules）
+    // 複製進暫存夾，再統一做整目錄原子切換；遇 EPERM/EBUSY 鎖定自動退回逐檔原子熱更新，
+    // 並在寫鎖檔前重算磁碟雜湊確認與 renderedSha256 一致。
     const { stageDir, ownedFiles, renderedSha256 } = stageCopyFiles(act);
     const existingIdenticalShared =
       isShared &&
@@ -341,7 +408,11 @@ export function executeActions(
       hashDirectory(act.targetPath, ownedFiles) === renderedSha256;
 
     let hotUpdated = false;
+    let swapStrategy = "directory-atomic";
+    let degradeReason = null;
+
     if (existingIdenticalShared) {
+      swapStrategy = "shared-reuse";
       try {
         if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
       } catch {}
@@ -379,15 +450,30 @@ export function executeActions(
           if (movedOld && !existsSync(act.targetPath) && existsSync(bakDir)) renameSync(bakDir, act.targetPath);
         } catch {}
 
-        // M1：整目錄 rename 遇 EPERM/EBUSY 句柄占用時，退回逐檔原子熱更新（單檔失敗自動回滾）
-        if (!movedOld && isLockError(err) && existsSync(act.targetPath) && !isLink(act.targetPath)) {
-          hotUpdateDirectoryFiles({
-            targetDir: act.targetPath,
-            files: act.files ?? {},
-            prevOwnedFiles: prev?.mode === "copy" ? prev.ownedFiles ?? [] : [],
-            ops: fsOps,
-          });
+        // M1 + G12：任一次目錄 rename（targetPath→bakDir 或 stageDir→targetPath）遇 EPERM/EBUSY 句柄占用時，
+        // 於還原 bakDir 後統一退回逐檔原子熱更新（單檔失敗自動回滾）
+        if (isLockError(err) && !isLink(act.targetPath)) {
+          try {
+            hotUpdateDirectoryFiles({
+              targetDir: act.targetPath,
+              files: act.files ?? {},
+              prevOwnedFiles: prev?.mode === "copy" ? prev.ownedFiles ?? [] : [],
+              ops: fsOps,
+            });
+          } catch (hotErr) {
+            if (isLockError(hotErr)) throw wrapLockFailure(hotErr, hostRunning, "熱更新");
+            throw hotErr;
+          }
+          // S4（§8.1-2 第 4 步）：重算磁碟 ownedFiles 雜湊確認與 renderedSha256 一致才寫鎖檔
+          const verifiedSha = hashDirectory(act.targetPath, ownedFiles);
+          if (verifiedSha !== renderedSha256) {
+            throw new Error(`逐檔熱更新後雜湊校驗失敗（預期 ${renderedSha256}，實際 ${verifiedSha}）：${act.targetPath}`);
+          }
           hotUpdated = true;
+          swapStrategy = "per-file-atomic";
+          degradeReason = `${err.code} on directory rename`;
+        } else if (isLockError(err)) {
+          throw wrapLockFailure(err, hostRunning, "寫入");
         } else {
           throw err;
         }
@@ -421,6 +507,8 @@ export function executeActions(
       targetPath: act.targetPath,
       fileCount: ownedFiles.length,
       degraded: entry.degraded,
+      swapStrategy,
+      ...(degradeReason ? { degradeReason } : {}),
       ...(hotUpdated ? { hotUpdated: true } : {}),
       ...(refCount > 1 ? { sharedRefCount: refCount } : {}),
     });
@@ -431,11 +519,18 @@ export function executeActions(
     lock.sourceRepo = sourceRepo;
     writeLockfile(lockPath, lock);
   }
-  return { lockPath, dryRun, results };
+  return { lockPath, dryRun, hostRunning, results };
 }
 
 /** 嚴格 owned-only 卸載：僅刪除鎖檔中登記的檔案與連結，共享目標僅於參考計數歸零時才刪除磁碟目標。 */
-export function executeUninstall({ lockPath, harness = null, scope = null, only = null, dryRun = false }) {
+export function executeUninstall({
+  lockPath,
+  harness = null,
+  scope = null,
+  only = null,
+  dryRun = false,
+  detectHost = detectRunningHost,
+}) {
   const loaded = readLockfile(lockPath);
   if (loaded.error) throw new Error(loaded.error);
   let lock = loaded.data;
@@ -447,6 +542,11 @@ export function executeUninstall({ lockPath, harness = null, scope = null, only 
     if (onlySet && !onlySet.has(e.name)) return false;
     return true;
   });
+
+  const hostRunning = summarizeHostRunning(
+    targets.map((e) => e.harness),
+    { detectHost },
+  );
 
   const results = [];
   let simLock = dryRun ? { ...lock, entries: [...lock.entries] } : null;
@@ -469,12 +569,19 @@ export function executeUninstall({ lockPath, harness = null, scope = null, only 
     const remainingRefs = countTargetRefs(lock, e.targetPath, { excludeId: e.id });
     let removed = 0;
     if (remainingRefs === 0) {
-      if (e.mode === "junction") {
-        for (const l of e.ownedLinks ?? [e.targetPath]) {
-          if (removeLinkOnly(l)) removed += 1;
+      try {
+        if (isLink(e.targetPath)) {
+          if (removeLinkOnly(e.targetPath)) removed += 1;
+        } else if (e.mode === "junction") {
+          for (const l of e.ownedLinks ?? [e.targetPath]) {
+            if (removeLinkOnly(l)) removed += 1;
+          }
+        } else {
+          removed = removeOwnedFiles(e.targetPath, e.ownedFiles ?? []);
         }
-      } else {
-        removed = removeOwnedFiles(e.targetPath, e.ownedFiles ?? []);
+      } catch (err) {
+        if (isLockError(err)) throw wrapLockFailure(err, hostRunning, "卸載");
+        throw err;
       }
     }
     lock = removeEntry(lock, e.id);
@@ -489,7 +596,7 @@ export function executeUninstall({ lockPath, harness = null, scope = null, only 
   }
 
   if (!dryRun && targets.length > 0) writeLockfile(lockPath, lock);
-  return { lockPath, dryRun, results };
+  return { lockPath, dryRun, hostRunning, results };
 }
 
 /** 唯讀比對鎖檔與當前倉內源／安裝態差異。 */

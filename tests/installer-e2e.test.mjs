@@ -392,6 +392,7 @@ test("M1 EPERM/EBUSY 整目錄鎖定退回逐檔原子熱更新 ＋ 單檔失敗
     lockPath: fakeLock,
     sourceRepo: fakeRepo,
     updateOnly: true,
+    detectHost: () => ({ harness: "antigravity", status: "running", running: true, matchedProcesses: ["Antigravity.exe"], checked: true, method: "mock" }),
     fsOps: {
       renameDirSync() {
         const err = new Error("EPERM: operation not permitted, rename");
@@ -402,6 +403,10 @@ test("M1 EPERM/EBUSY 整目錄鎖定退回逐檔原子熱更新 ＋ 單檔失敗
   });
   assert.equal(hotRes.results[0].status, "updated");
   assert.equal(hotRes.results[0].hotUpdated, true);
+  assert.equal(hotRes.results[0].swapStrategy, "per-file-atomic");
+  assert.equal(hotRes.results[0].degradeReason, "EPERM on directory rename");
+  assert.equal(hotRes.hostRunning.running, true);
+  assert.deepEqual(hotRes.hostRunning.processes, ["Antigravity.exe"]);
   assert.equal(existsSync(join(mlDir, "hooks", "lib", "hot-added.mjs")), true);
   assert.equal(readFileSync(userNote, "utf-8"), "keep-across-hot-update");
   assert.equal(
@@ -411,12 +416,12 @@ test("M1 EPERM/EBUSY 整目錄鎖定退回逐檔原子熱更新 ＋ 單檔失敗
       repoRoot: fakeRepo,
       harness: "antigravity",
       envOpts: { homeDir: fakeHome, configRoot: fakeConfig },
-      detectHost: () => ({ harness: "antigravity", running: true, matchedProcesses: ["Antigravity.exe"], checked: true, method: "mock" }),
+      detectHost: () => ({ harness: "antigravity", status: "running", running: true, matchedProcesses: ["Antigravity.exe"], checked: true, method: "mock" }),
     }).ok,
     true,
   );
 
-  // 2. 再次改動兩個源檔，模擬目錄 rename EBUSY 且第二個單檔 rename 拋 EBUSY → 全量回滾、鎖檔未變、doctor 仍 PASS
+  // 2. 再次改動兩個源檔，模擬目錄 rename EBUSY 且第二個單檔 rename 拋 EBUSY → 全量回滾、鎖檔未變、附宿主關閉提示且不洩漏 .tmp 路徑
   const prevLockRaw = readFileSync(fakeLock, "utf-8");
   writeFileSync(extraSrc, "export const hot = 2;\n");
   const extraSrc2 = join(fakeRepo, "plugins", "memory-loop", "hooks", "lib", "hot-added-2.mjs");
@@ -436,6 +441,7 @@ test("M1 EPERM/EBUSY 整目錄鎖定退回逐檔原子熱更新 ＋ 單檔失敗
       lockPath: fakeLock,
       sourceRepo: fakeRepo,
       updateOnly: true,
+      detectHost: () => ({ harness: "antigravity", status: "running", running: true, matchedProcesses: ["Antigravity.exe"], checked: true, method: "mock" }),
       fsOps: {
         renameDirSync() {
           const err = new Error("EBUSY: resource busy");
@@ -459,10 +465,35 @@ test("M1 EPERM/EBUSY 整目錄鎖定退回逐檔原子熱更新 ＋ 單檔失敗
   assert.ok(caught, "單檔 EBUSY 應拋錯");
   assert.equal(caught.code, "EBUSY");
   assert.equal(caught.rolledBack, true);
+  assert.match(caught.message, /請先關閉宿主進程/);
+  assert.doesNotMatch(caught.message, /\.tmp\./, "錯誤訊息不得洩漏內部 .tmp 暫存檔名");
+  assert.equal(caught.hostRunning.running, true);
   assert.equal(readFileSync(fakeLock, "utf-8"), prevLockRaw, "失敗回滾時鎖檔不可被寫髒");
   assert.equal(readFileSync(join(mlDir, "hooks", "lib", "hot-added.mjs"), "utf-8"), "export const hot = 1;\n");
   assert.equal(existsSync(join(mlDir, "hooks", "lib", "hot-added-2.mjs")), false);
   assert.equal(readFileSync(userNote, "utf-8"), "keep-across-hot-update");
+
+  // 3. G9：非鎖定錯誤（如 EIO）絕不可退回逐檔熱更新
+  let nonLockErr = null;
+  try {
+    executeActions(planV3, {
+      lockPath: fakeLock,
+      sourceRepo: fakeRepo,
+      updateOnly: true,
+      fsOps: {
+        renameDirSync() {
+          const err = new Error("EIO: disk I/O error");
+          err.code = "EIO";
+          throw err;
+        },
+      },
+    });
+  } catch (err) {
+    nonLockErr = err;
+  }
+  assert.ok(nonLockErr);
+  assert.equal(nonLockErr.code, "EIO");
+  assert.equal(existsSync(join(mlDir, "hooks", "lib", "hot-added-2.mjs")), false, "非鎖定錯誤絕不可退回熱更新");
 });
 
 test("M1 退出閘門：專案級 .agents/skills/ 雙模擬 adapter 共享參考計數（零衝突、卸一留盤、歸零移除）", () => {
@@ -600,7 +631,7 @@ test("M1 doctor：D0 先報路徑與宿主狀態 ＋ D7 深度／SKILL.md 實體
   });
   assert.equal(docBefore.checks[0].code, "D0");
   assert.ok(docBefore.checks.some((c) => c.code === "D0" && c.subject === "mock-pi"));
-  assert.ok(docBefore.checks.some((c) => c.code === "D0" && c.subject === "mock-pi:host" && c.message.includes("運行中")));
+  assert.ok(docBefore.checks.some((c) => c.code === "D0" && c.subject === "mock-pi:host" && c.message.includes("宿主進程運行中")));
   assert.ok(docBefore.paths.harnesses["mock-pi"].probeTrace.length >= 1);
 
   // 2. 安裝後建立原生目錄同名技能 → D7 應同時通過結構檢查、報 native_first 遮蔽 WARN、報 requiresProjectTrust WARN
@@ -699,4 +730,105 @@ test("M1 cwd 無關 bin/siltloop.mjs 回歸測試：跨目錄呼叫與經目錄�
   const listOut = JSON.parse(rViaLink.stdout);
   assert.equal(listOut.harnesses[0].id, "antigravity");
   assert.ok(Array.isArray(listOut.harnesses[0].probeTrace) && listOut.harnesses[0].probeTrace.length >= 2);
+  assert.ok(listOut.harnesses[0].hostRunning && typeof listOut.harnesses[0].hostRunning.status === "string", "S2：list 必回報 hostRunning");
+});
+
+test("S1 共享技能不相容防護（junction→copy / copy→junction / 不同來源）與 copy+copy 共享復用", () => {
+  const fakeRepo = makeTempRepoCopy();
+  const fakeRepo2 = makeTempRepoCopy();
+  writeFileSync(join(fakeRepo2, "skills", "cross-review", "SKILL.md"), "---\nname: cross-review\n---\n# Different Source\n");
+
+  const scratch = tmp("inst-e2e-s1-");
+  const proj = join(scratch, "proj");
+  const fakeHome = join(scratch, "home");
+  mkdirSync(proj, { recursive: true });
+  mkdirSync(fakeHome, { recursive: true });
+
+  const sharedCaps = {
+    projectSkillsDir: ".agents/skills",
+    userSkillsDir: "~/.agents/skills",
+    defaultSkillScope: "project",
+    nativeVsAgentsPrecedence: "same",
+    defaultSkillMode: "junction",
+    supportsJunction: true,
+    maxSkillDepth: 1,
+    requiresProjectTrust: false,
+  };
+  const mockA = { id: "mock-a", capabilities: sharedCaps };
+  const mockB = { id: "mock-b", capabilities: sharedCaps };
+  const lockPath = join(proj, ".agents", ".siltloop-lock.json");
+  const src1 = join(fakeRepo, "skills", "cross-review");
+  const src2 = join(fakeRepo2, "skills", "cross-review");
+  const target = join(proj, ".agents", "skills", "cross-review");
+
+  // 1. A 以 junction 安裝 → B 以 copy 嘗試共享必拋 ConflictError 且不破壞 A 的 junction
+  const actAJunc = planSkillAction({ adapter: mockA, scope: "project", mode: "junction", name: "cross-review", version: "1.2.0", sourceDir: src1, projectRoot: proj, homeDir: fakeHome });
+  executeActions([actAJunc], { lockPath, sourceRepo: fakeRepo });
+  LINKS.push(target);
+
+  const actBCopy = planSkillAction({ adapter: mockB, scope: "project", mode: "copy", name: "cross-review", version: "1.2.0", sourceDir: src1, projectRoot: proj, homeDir: fakeHome });
+  assert.throws(() => executeActions([actBCopy], { lockPath, sourceRepo: fakeRepo }), /模式不一致/);
+  assert.equal(isLink(target), true, "S1：被拒後 A 的 junction 絕不可被破壞");
+  assert.equal(readLockfile(lockPath).data.entries.length, 1);
+
+  // 2. A 以 junction 安裝 → B 以不同來源的 junction 嘗試共享必拋 ConflictError
+  const actBJuncDiff = planSkillAction({ adapter: mockB, scope: "project", mode: "junction", name: "cross-review", version: "1.2.0", sourceDir: src2, projectRoot: proj, homeDir: fakeHome });
+  assert.throws(() => executeActions([actBJuncDiff], { lockPath, sourceRepo: fakeRepo2 }), /來源或內容不一致/);
+  executeUninstall({ lockPath, harness: "mock-a", scope: "project" });
+  assert.equal(isLink(target), false);
+
+  // 3. A 以 copy 安裝 → B 以 junction 嘗試共享必拋 ConflictError；不同來源 copy 也必拋 ConflictError
+  const actACopy = planSkillAction({ adapter: mockA, scope: "project", mode: "copy", name: "cross-review", version: "1.2.0", sourceDir: src1, projectRoot: proj, homeDir: fakeHome });
+  executeActions([actACopy], { lockPath, sourceRepo: fakeRepo });
+
+  const actBJunc = planSkillAction({ adapter: mockB, scope: "project", mode: "junction", name: "cross-review", version: "1.2.0", sourceDir: src1, projectRoot: proj, homeDir: fakeHome });
+  assert.throws(() => executeActions([actBJunc], { lockPath, sourceRepo: fakeRepo }), /模式不一致/);
+
+  const actBCopyDiff = planSkillAction({ adapter: mockB, scope: "project", mode: "copy", name: "cross-review", version: "1.2.0", sourceDir: src2, projectRoot: proj, homeDir: fakeHome });
+  assert.throws(() => executeActions([actBCopyDiff], { lockPath, sourceRepo: fakeRepo2 }), /來源或內容不一致/);
+
+  // 4. 同源 copy + copy 共享成功（shared-reuse），卸一留盤、歸零清除（G9）
+  const resBCopySame = executeActions([actBCopy], { lockPath, sourceRepo: fakeRepo });
+  assert.equal(resBCopySame.results[0].status, "installed");
+  assert.equal(resBCopySame.results[0].swapStrategy, "shared-reuse");
+  assert.equal(resBCopySame.results[0].sharedRefCount, 2);
+
+  const un1 = executeUninstall({ lockPath, harness: "mock-a", scope: "project" });
+  assert.equal(un1.results[0].retainedByRefs, 1);
+  assert.equal(existsSync(join(target, "SKILL.md")), true);
+
+  const un2 = executeUninstall({ lockPath, harness: "mock-b", scope: "project" });
+  assert.equal(un2.results[0].removed >= 1, true);
+  assert.equal(existsSync(target), false);
+});
+
+test("S3 CLI --home 覆寫環境變數 GEMINI_CONFIG_DIR ＋ G2 doctor D0 探測失敗輸出 unknown", () => {
+  const h = isolatedHome("inst-e2e-s3g2-");
+  const envCfg = join(h.scratch, "env-gemini-cfg");
+  const homeCfg = join(h.fakeHome, ".gemini", "config");
+  mkdirSync(envCfg, { recursive: true });
+  mkdirSync(homeCfg, { recursive: true });
+
+  const envWithGemini = { ...h.env, GEMINI_CONFIG_DIR: envCfg };
+  const rList = runBin(["list", "--home", h.fakeHome], h.scratch, envWithGemini);
+  assert.equal(rList.status, 0, rList.stderr);
+  const listJson = JSON.parse(rList.stdout);
+  assert.equal(listJson.harnesses[0].resolvedFrom, "cli_home");
+  assert.equal(listJson.harnesses[0].configRoot, homeCfg, "顯式 --home 必須壓過 GEMINI_CONFIG_DIR");
+
+  const rDry = runBin(["install", "--harness", "antigravity", "--home", h.fakeHome, "--lock", h.newLock, "--dry-run"], h.scratch, envWithGemini);
+  assert.equal(rDry.status, 0, rDry.stderr);
+  const dryJson = JSON.parse(rDry.stdout);
+  assert.ok(dryJson.results.every((r) => r.targetPath.startsWith(homeCfg)), "install 目標必須落在 --home 下而非環境變數目錄");
+
+  // G2：進程探測失敗時 D0 必輸出 unknown
+  const docUnknown = runDoctor({
+    adapters: new Map([["antigravity", antigravityAdapter]]),
+    lockPath: h.newLock,
+    repoRoot: REAL_REPO,
+    harness: "antigravity",
+    envOpts: { homeDir: h.fakeHome, homeExplicit: true },
+    detectHost: () => ({ harness: "antigravity", status: "unknown", running: false, matchedProcesses: [], checked: false, method: "mock", error: "timeout" }),
+  });
+  assert.ok(docUnknown.checks.some((c) => c.code === "D0" && c.subject === "antigravity:host" && c.message.includes("unknown")));
 });

@@ -17,7 +17,7 @@ import {
   resolveLinkTarget,
 } from "../src/core/fs-ops.mjs";
 import { hashDirectory, hashFileMap } from "../src/core/hash.mjs";
-import { detectRunningHost, isLockError } from "../src/core/host-detect.mjs";
+import { detectRunningHost, isLockError, summarizeHostRunning } from "../src/core/host-detect.mjs";
 import {
   countTargetRefs,
   defaultLockPath,
@@ -278,6 +278,20 @@ test("M1 host-detect：isLockError 辨識 EPERM/EBUSY；detectRunningHost 比對
   });
   assert.equal(unknown.running, false);
   assert.equal(unknown.checked, false);
+  assert.equal(unknown.status, "unknown");
+
+  // S2 summarizeHostRunning 三態
+  const sumRun = summarizeHostRunning(["antigravity"], { detectHost: () => running });
+  assert.equal(sumRun.status, "running");
+  assert.equal(sumRun.strategy, "per-file-atomic-fallback");
+  assert.deepEqual(sumRun.processes, ["Antigravity.exe"]);
+
+  const sumStop = summarizeHostRunning(["antigravity"], { detectHost: () => stopped });
+  assert.equal(sumStop.status, "stopped");
+  assert.equal(sumStop.strategy, "directory-atomic");
+
+  const sumUnk = summarizeHostRunning(["antigravity"], { detectHost: () => failed });
+  assert.equal(sumUnk.status, "unknown");
 });
 
 test("M1 hotUpdateDirectoryFiles：逐檔原子熱更新、保留未登記檔、單檔 EPERM/EBUSY 失敗全量回滾", () => {
@@ -304,7 +318,7 @@ test("M1 hotUpdateDirectoryFiles：逐檔原子熱更新、保留未登記檔、
   assert.equal(existsSync(join(target, "stale.txt")), false);
   assert.equal(readFileSync(join(target, "user-unowned.txt"), "utf-8"), "precious");
 
-  // 反向：越界路徑與連結根目錄皆拒絕且不改動磁碟
+  // 反向：越界路徑與連結根目錄皆拒絕且不改動磁碟（G9）
   assert.throws(
     () =>
       hotUpdateDirectoryFiles({
@@ -315,6 +329,15 @@ test("M1 hotUpdateDirectoryFiles：逐檔原子熱更新、保留未登記檔、
     /越界/,
   );
   assert.equal(existsSync(join(d, "escape.txt")), false);
+
+  const linkRoot = join(d, "linked-plugin");
+  createDirLink(target, linkRoot);
+  LINKS.push(linkRoot);
+  assert.throws(
+    () => hotUpdateDirectoryFiles({ targetDir: linkRoot, files: { "a.txt": "via-link" }, prevOwnedFiles: ["a.txt"] }),
+    /符號連結/,
+  );
+  assert.equal(readFileSync(join(target, "a.txt"), "utf-8"), "new-a");
 });
 
 test("M1 hotUpdateDirectoryFiles 單檔 EPERM/EBUSY 失敗完整回滾（真實 rename 第一檔、第二檔失敗）", async () => {
@@ -357,6 +380,37 @@ test("M1 hotUpdateDirectoryFiles 單檔 EPERM/EBUSY 失敗完整回滾（真實 
   assert.equal(existsSync(join(target, "new-only.txt")), false, "未寫入的新檔不應存在");
   assert.equal(readFileSync(join(target, "keep.txt"), "utf-8"), "user-keep", "未登記檔必須完好");
   assert.equal(readdirSync(target).some((n) => n.includes(".tmp.")), false, "不可遺留 .tmp 暫存檔");
+
+  // S4：回滾階段若還原寫入也失敗，rolledBack 必須為 false 並記錄 rollbackFailures
+  let calls2 = 0;
+  let rbFailErr = null;
+  try {
+    hotUpdateDirectoryFiles({
+      targetDir: target,
+      files: { "a.txt": "fail-rb-a", "b.txt": "fail-rb-b" },
+      prevOwnedFiles: ["a.txt", "b.txt"],
+      ops: {
+        renameSync(from, to) {
+          calls2 += 1;
+          if (calls2 === 2) {
+            const e = new Error("EBUSY: locked");
+            e.code = "EBUSY";
+            throw e;
+          }
+          return realRenameSync(from, to);
+        },
+        rollbackWriteFileSync() {
+          throw new Error("EACCES: rollback denied");
+        },
+      },
+    });
+  } catch (err) {
+    rbFailErr = err;
+  }
+  assert.ok(rbFailErr);
+  assert.equal(rbFailErr.rolledBack, false, "回滾失敗時 rolledBack 絕不可偽報 true");
+  assert.equal(rbFailErr.rollbackFailures.length, 1);
+  assert.equal(rbFailErr.rollbackFailures[0].rel, "a.txt");
 });
 
 test("M1 lockfile 共享目標參考計數 ＋ planner 依 capabilities 驅動技能落點與預設模式", () => {
