@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
@@ -165,4 +166,143 @@ export function removeOwnedFiles(baseDir, ownedFiles) {
     }
   }
   return removed;
+}
+
+function pruneEmptyParents(base, absPaths) {
+  const prefix = base.endsWith(sep) ? base : base + sep;
+  const dirs = new Set();
+  for (const abs of absPaths) {
+    let d = dirname(abs);
+    while (d !== base && d.startsWith(prefix)) {
+      dirs.add(d);
+      const parent = dirname(d);
+      if (parent === d) break;
+      d = parent;
+    }
+  }
+  for (const d of [...dirs].sort((a, b) => b.length - a.length)) {
+    try {
+      if (existsSync(d) && !isLink(d) && readdirSync(d).length === 0) rmdirSync(d);
+    } catch {}
+  }
+}
+
+/**
+ * 逐檔原子熱更新（供整目錄 rename 遇 EPERM/EBUSY 鎖定時退路使用）：
+ *   1. 全量校驗 nextOwned 與 prevOwnedFiles 均落在 targetDir 內；
+ *   2. 內容未變動的檔案跳過寫入，降低鎖檔衝突；
+ *   3. 變更／新增檔案逐檔寫入 .tmp 後 rename 覆蓋，並記錄原位元組日誌；
+ *   4. 任一單檔寫入／rename／刪陳舊檔失敗時，反向回滾所有已更動檔案並清理殘留 .tmp，保持原狀。
+ */
+export function hotUpdateDirectoryFiles({ targetDir, files, prevOwnedFiles = [], ops = {} }) {
+  if (isLink(targetDir)) {
+    throw new Error(`拒絕熱更新：目標根目錄本身是符號連結／junction（${targetDir}）`);
+  }
+  const base = resolve(targetDir);
+  const nextKeys = Object.keys(files ?? {}).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const nextSet = new Set(nextKeys);
+
+  const nextTargets = [];
+  for (const rel of nextKeys) {
+    const abs = resolveInsideBase(base, rel);
+    if (!abs) throw new Error(`拒絕熱更新：目標檔案路徑越界或非法（${rel} ∉ ${base}）`);
+    nextTargets.push({ rel, abs });
+  }
+  const staleTargets = [];
+  for (const rel of prevOwnedFiles ?? []) {
+    const abs = resolveInsideBase(base, rel);
+    if (!abs) throw new Error(`拒絕熱更新：prevOwnedFiles 路徑越界或非法（${rel} ∉ ${base}）`);
+    if (!nextSet.has(rel)) staleTargets.push({ rel, abs });
+  }
+
+  const doWriteFile = ops.writeFileSync ?? writeFileSync;
+  const doRename = ops.renameSync ?? renameSync;
+  const doUnlink = ops.unlinkSync ?? unlinkSync;
+
+  const journal = [];
+  const updatedFiles = [];
+  const skippedFiles = [];
+  const removedStale = [];
+  let activeTmp = null;
+
+  try {
+    mkdirSync(base, { recursive: true });
+    for (let i = 0; i < nextTargets.length; i++) {
+      const { rel, abs } = nextTargets[i];
+      const raw = files[rel];
+      const nextBuf = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), "utf-8");
+
+      let existed = false;
+      let prevBuf = null;
+      if (existsSync(abs) && !isLink(abs)) {
+        existed = true;
+        prevBuf = readFileSync(abs);
+        if (prevBuf.equals(nextBuf)) {
+          skippedFiles.push(rel);
+          continue;
+        }
+      }
+
+      mkdirSync(dirname(abs), { recursive: true });
+      const tmp = `${abs}.tmp.${process.pid}.${Date.now()}.${i}`;
+      activeTmp = tmp;
+      doWriteFile(tmp, nextBuf);
+      doRename(tmp, abs);
+      activeTmp = null;
+      journal.push({ rel, abs, existed, prevBuf });
+      updatedFiles.push(rel);
+    }
+
+    for (const { rel, abs } of staleTargets) {
+      if (isLink(abs)) {
+        removeLinkOnly(abs);
+        removedStale.push(rel);
+      } else if (existsSync(abs)) {
+        const prevBuf = readFileSync(abs);
+        doUnlink(abs);
+        journal.push({ rel, abs, existed: true, prevBuf });
+        removedStale.push(rel);
+      }
+    }
+
+    if (staleTargets.length > 0) {
+      pruneEmptyParents(
+        base,
+        staleTargets.map((s) => s.abs),
+      );
+    }
+
+    return { hotUpdated: true, updatedFiles, skippedFiles, removedStale };
+  } catch (err) {
+    if (activeTmp) {
+      try {
+        if (existsSync(activeTmp)) rmSync(activeTmp, { force: true });
+      } catch {}
+    }
+    const createdAbs = [];
+    for (let i = journal.length - 1; i >= 0; i--) {
+      const item = journal[i];
+      try {
+        if (item.existed) {
+          mkdirSync(dirname(item.abs), { recursive: true });
+          const rbTmp = `${item.abs}.rb.${process.pid}.${Date.now()}.${i}`;
+          try {
+            writeFileSync(rbTmp, item.prevBuf);
+            renameSync(rbTmp, item.abs);
+          } catch {
+            try {
+              if (existsSync(rbTmp)) rmSync(rbTmp, { force: true });
+            } catch {}
+            writeFileSync(item.abs, item.prevBuf);
+          }
+        } else {
+          if (existsSync(item.abs)) rmSync(item.abs, { force: true });
+          createdAbs.push(item.abs);
+        }
+      } catch {}
+    }
+    if (createdAbs.length > 0) pruneEmptyParents(base, createdAbs);
+    err.rolledBack = true;
+    throw err;
+  }
 }

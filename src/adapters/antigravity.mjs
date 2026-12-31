@@ -2,8 +2,9 @@
 // R7：按 scope（user / project）動態渲染降級技能的 project.mjs 定位式，不再寫死用戶級路徑。
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { hashDirectory, hashFileMap, walkRelativeFiles } from "../core/hash.mjs";
+import { planSkillAction } from "../core/planner.mjs";
 
 const ZCODE_LOCATOR_RE =
   /ML=\$\(node -e "[^"]*installed_plugins\.json[^"]*"\)\/hooks\/lib\/project\.mjs/g;
@@ -120,24 +121,111 @@ export const antigravityAdapter = {
     commands: false,
     mcp: true,
     skillPrecedence: "workspace_first",
+    // docs/spec/adapter-skills-spec.md §2.1
+    projectSkillsDir: ".agents/skills",
+    userSkillsDir: "~/.gemini/config/skills",
+    defaultSkillScope: "project",
+    nativeVsAgentsPrecedence: "same",
+    defaultSkillMode: "junction",
+    supportsJunction: true,
+    maxSkillDepth: 1,
+    requiresProjectTrust: false,
   },
 
-  detect({ homeDir = homedir(), configRoot = null } = {}) {
-    const root = configRoot ?? join(homeDir, ".gemini", "config");
-    const installed = existsSync(root);
+  detect({ homeDir = homedir(), configRoot = null, env = process.env, projectRoot = null } = {}) {
+    const probeTrace = [];
+    let selectedRoot = null;
+    let resolvedFrom = null;
+
+    if (configRoot) {
+      const p = resolve(configRoot);
+      const exists = existsSync(p);
+      probeTrace.push({ source: "cli_flag", path: p, exists, selected: true });
+      selectedRoot = p;
+      resolvedFrom = "cli_flag";
+    }
+
+    const envRoot = env?.ANTIGRAVITY_CONFIG_ROOT || env?.GEMINI_CONFIG_DIR || null;
+    if (envRoot) {
+      const p = resolve(envRoot);
+      const exists = existsSync(p);
+      const selected = !selectedRoot && exists;
+      probeTrace.push({
+        source: "env",
+        key: env?.ANTIGRAVITY_CONFIG_ROOT ? "ANTIGRAVITY_CONFIG_ROOT" : "GEMINI_CONFIG_DIR",
+        path: p,
+        exists,
+        selected,
+      });
+      if (selected) {
+        selectedRoot = p;
+        resolvedFrom = "env";
+      }
+    }
+
+    const defaultConfig = join(homeDir, ".gemini", "config");
+    const defaultExists = existsSync(defaultConfig);
+    const selectDefault = !selectedRoot && defaultExists;
+    probeTrace.push({ source: "default_home", path: defaultConfig, exists: defaultExists, selected: selectDefault });
+    if (selectDefault) {
+      selectedRoot = defaultConfig;
+      resolvedFrom = "default_home";
+    }
+
+    const fallbackAgy = join(homeDir, ".gemini", "antigravity");
+    const fallbackExists = existsSync(fallbackAgy);
+    probeTrace.push({
+      source: "fallback_home",
+      path: fallbackAgy,
+      exists: fallbackExists,
+      selected: false,
+      note: "Antigravity app data root",
+    });
+
+    if (!selectedRoot) {
+      selectedRoot = envRoot ? resolve(envRoot) : defaultConfig;
+      resolvedFrom = envRoot ? "env_missing" : "default_home_missing";
+    }
+
+    const installed = existsSync(selectedRoot) || (!configRoot && fallbackExists);
+    const projectSkillsPath = projectRoot ? join(projectRoot, ".agents", "skills") : null;
+    if (projectSkillsPath) {
+      probeTrace.push({
+        source: "project_skills",
+        path: projectSkillsPath,
+        exists: existsSync(projectSkillsPath),
+        selected: false,
+      });
+    }
+
     return {
       id: "antigravity",
       installed,
-      configRoot: root,
-      pluginsDir: join(root, "plugins"),
-      skillsDir: join(root, "skills"),
-      configJson: join(root, "config.json"),
+      configRoot: selectedRoot,
+      resolvedFrom,
+      pluginsDir: join(selectedRoot, "plugins"),
+      skillsDir: join(selectedRoot, "skills"),
+      configJson: join(selectedRoot, "config.json"),
+      ...(projectSkillsPath ? { projectSkillsDir: projectSkillsPath } : {}),
+      probeTrace,
     };
   },
 
-  plan({ repoRoot, scope = "user", mode = "auto", only = null, exclude = null, homeDir = homedir(), configRoot = null, projectRoot = process.cwd() }) {
+  plan({
+    repoRoot,
+    scope = "user",
+    mode = "auto",
+    only = null,
+    exclude = null,
+    homeDir = homedir(),
+    configRoot = null,
+    env = process.env,
+    projectRoot = process.cwd(),
+  }) {
+    const detected = this.detect({ homeDir, configRoot, env, projectRoot });
+    const effectiveConfigRoot = configRoot ?? (detected.resolvedFrom === "env" ? detected.configRoot : null);
     const baseRoot =
-      scope === "project" ? join(projectRoot, ".agents") : configRoot ?? join(homeDir, ".gemini", "config");
+      scope === "project" ? join(projectRoot, ".agents") : effectiveConfigRoot ?? join(homeDir, ".gemini", "config");
     const onlySet = only && only.length ? new Set(only) : null;
     const excludeSet = exclude && exclude.length ? new Set(exclude) : null;
     const keep = (name) => (!onlySet || onlySet.has(name)) && (!excludeSet || !excludeSet.has(name));
@@ -164,40 +252,27 @@ export const antigravityAdapter = {
     }
 
     if (keep("cross-review")) {
-      const srcDir = join(repoRoot, "skills", "cross-review");
-      const sourceSha256 = hashDirectory(srcDir);
-      const skillMode = mode === "copy" ? "copy" : "junction";
-      const act = {
-        harness: "antigravity",
+      const act = planSkillAction({
+        adapter: this,
         scope,
-        kind: "skill",
+        mode,
         name: "cross-review",
         version: "1.2.0",
-        mode: skillMode,
-        targetPath: join(baseRoot, "skills", "cross-review"),
-        sourceSha256,
+        sourceDir: join(repoRoot, "skills", "cross-review"),
+        homeDir,
+        configRoot: effectiveConfigRoot,
+        projectRoot,
         degraded: [],
-      };
-      if (skillMode === "junction") {
-        act.linkTarget = srcDir;
-        act.renderedSha256 = sourceSha256;
-      } else {
-        const files = {};
-        for (const rel of walkRelativeFiles(srcDir)) {
-          files[rel] = readFileSync(join(srcDir, ...rel.split("/")));
-        }
-        act.files = files;
-        act.renderedSha256 = hashFileMap(files);
-      }
-      actions.push(act);
+      });
+      if (act) actions.push(act);
     }
 
     return actions;
   },
 
-  checkContract({ homeDir = homedir(), configRoot = null } = {}, entries = []) {
+  checkContract({ homeDir = homedir(), configRoot = null, env = process.env } = {}, entries = []) {
     const checks = [];
-    const root = configRoot ?? join(homeDir, ".gemini", "config");
+    const root = this.detect({ homeDir, configRoot, env }).configRoot;
     const cfgPath = join(root, "config.json");
     if (existsSync(cfgPath)) {
       try {

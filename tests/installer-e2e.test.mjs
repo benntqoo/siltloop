@@ -1,12 +1,16 @@
 // T3：沙箱全鏈端到端測試（S6 臨時源副本＋R1 copy 裝態＋R2 交易式衝突預檢＋R5 plain update 修復＋R6 CLI 錯誤碼＋R7 project scope＋D2/D4 反向分支）。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { antigravityAdapter } from "../src/adapters/antigravity.mjs";
+import { runDoctor } from "../src/core/doctor.mjs";
 import { createDirLink, isLink, removeLinkOnly } from "../src/core/fs-ops.mjs";
+import { readLockfile } from "../src/core/lockfile.mjs";
+import { executeActions, executeUninstall, planSkillAction } from "../src/core/planner.mjs";
 import { runCli } from "../src/cli.mjs";
 
 const REAL_REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -349,4 +353,350 @@ test("N9 diff：留有舊版鎖檔時附遷移提示，沒有舊鎖檔則不多�
     doc.diffs.map((d) => d.state),
     ["not-installed", "not-installed"],
   );
+});
+
+test("M1 EPERM/EBUSY 整目錄鎖定退回逐檔原子熱更新 ＋ 單檔失敗回滾 E2E", () => {
+  const fakeRepo = makeTempRepoCopy();
+  const scratch = tmp("inst-e2e-hot-");
+  const fakeHome = join(scratch, "home");
+  const fakeConfig = join(fakeHome, ".gemini", "config");
+  const fakeLock = join(fakeHome, ".agents", ".siltloop-lock.json");
+  mkdirSync(fakeConfig, { recursive: true });
+
+  const planV1 = antigravityAdapter.plan({
+    repoRoot: fakeRepo,
+    scope: "user",
+    mode: "copy",
+    only: ["memory-loop"],
+    homeDir: fakeHome,
+    configRoot: fakeConfig,
+  });
+  const initRes = executeActions(planV1, { lockPath: fakeLock, sourceRepo: fakeRepo });
+  assert.equal(initRes.results[0].status, "installed");
+  const mlDir = planV1[0].targetPath;
+  const userNote = join(mlDir, "user-keep.txt");
+  writeFileSync(userNote, "keep-across-hot-update");
+
+  // 1. 修改源檔並模擬整目錄 rename 拋 EPERM（宿主持有目錄句柄）→ 自動退回逐檔原子熱更新成功
+  const extraSrc = join(fakeRepo, "plugins", "memory-loop", "hooks", "lib", "hot-added.mjs");
+  writeFileSync(extraSrc, "export const hot = 1;\n");
+  const planV2 = antigravityAdapter.plan({
+    repoRoot: fakeRepo,
+    scope: "user",
+    mode: "copy",
+    only: ["memory-loop"],
+    homeDir: fakeHome,
+    configRoot: fakeConfig,
+  });
+  const hotRes = executeActions(planV2, {
+    lockPath: fakeLock,
+    sourceRepo: fakeRepo,
+    updateOnly: true,
+    fsOps: {
+      renameDirSync() {
+        const err = new Error("EPERM: operation not permitted, rename");
+        err.code = "EPERM";
+        throw err;
+      },
+    },
+  });
+  assert.equal(hotRes.results[0].status, "updated");
+  assert.equal(hotRes.results[0].hotUpdated, true);
+  assert.equal(existsSync(join(mlDir, "hooks", "lib", "hot-added.mjs")), true);
+  assert.equal(readFileSync(userNote, "utf-8"), "keep-across-hot-update");
+  assert.equal(
+    runDoctor({
+      adapters: new Map([["antigravity", antigravityAdapter]]),
+      lockPath: fakeLock,
+      repoRoot: fakeRepo,
+      harness: "antigravity",
+      envOpts: { homeDir: fakeHome, configRoot: fakeConfig },
+      detectHost: () => ({ harness: "antigravity", running: true, matchedProcesses: ["Antigravity.exe"], checked: true, method: "mock" }),
+    }).ok,
+    true,
+  );
+
+  // 2. 再次改動兩個源檔，模擬目錄 rename EBUSY 且第二個單檔 rename 拋 EBUSY → 全量回滾、鎖檔未變、doctor 仍 PASS
+  const prevLockRaw = readFileSync(fakeLock, "utf-8");
+  writeFileSync(extraSrc, "export const hot = 2;\n");
+  const extraSrc2 = join(fakeRepo, "plugins", "memory-loop", "hooks", "lib", "hot-added-2.mjs");
+  writeFileSync(extraSrc2, "export const hot2 = 2;\n");
+  const planV3 = antigravityAdapter.plan({
+    repoRoot: fakeRepo,
+    scope: "user",
+    mode: "copy",
+    only: ["memory-loop"],
+    homeDir: fakeHome,
+    configRoot: fakeConfig,
+  });
+  let fileRenames = 0;
+  let caught = null;
+  try {
+    executeActions(planV3, {
+      lockPath: fakeLock,
+      sourceRepo: fakeRepo,
+      updateOnly: true,
+      fsOps: {
+        renameDirSync() {
+          const err = new Error("EBUSY: resource busy");
+          err.code = "EBUSY";
+          throw err;
+        },
+        renameSync(from, to) {
+          fileRenames += 1;
+          if (fileRenames === 2) {
+            const err = new Error("EBUSY: single file locked");
+            err.code = "EBUSY";
+            throw err;
+          }
+          return renameSync(from, to);
+        },
+      },
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, "單檔 EBUSY 應拋錯");
+  assert.equal(caught.code, "EBUSY");
+  assert.equal(caught.rolledBack, true);
+  assert.equal(readFileSync(fakeLock, "utf-8"), prevLockRaw, "失敗回滾時鎖檔不可被寫髒");
+  assert.equal(readFileSync(join(mlDir, "hooks", "lib", "hot-added.mjs"), "utf-8"), "export const hot = 1;\n");
+  assert.equal(existsSync(join(mlDir, "hooks", "lib", "hot-added-2.mjs")), false);
+  assert.equal(readFileSync(userNote, "utf-8"), "keep-across-hot-update");
+});
+
+test("M1 退出閘門：專案級 .agents/skills/ 雙模擬 adapter 共享參考計數（零衝突、卸一留盤、歸零移除）", () => {
+  const fakeRepo = makeTempRepoCopy();
+  const scratch = tmp("inst-e2e-shared-");
+  const proj = join(scratch, "proj");
+  const fakeHome = join(scratch, "home");
+  mkdirSync(proj, { recursive: true });
+  mkdirSync(fakeHome, { recursive: true });
+
+  const sharedCaps = {
+    projectSkillsDir: ".agents/skills",
+    userSkillsDir: "~/.agents/skills",
+    defaultSkillScope: "project",
+    nativeVsAgentsPrecedence: "same",
+    defaultSkillMode: "junction",
+    supportsJunction: true,
+    maxSkillDepth: 1,
+    requiresProjectTrust: false,
+  };
+  const mockAlpha = { id: "mock-alpha", capabilities: sharedCaps };
+  const mockBeta = { id: "mock-beta", capabilities: sharedCaps };
+  const lockPath = join(proj, ".agents", ".siltloop-lock.json");
+  const srcDir = join(fakeRepo, "skills", "cross-review");
+  const sharedTarget = join(proj, ".agents", "skills", "cross-review");
+
+  // 1. mock-alpha 安裝（junction）
+  const actA = planSkillAction({
+    adapter: mockAlpha,
+    scope: "project",
+    mode: "auto",
+    name: "cross-review",
+    version: "1.2.0",
+    sourceDir: srcDir,
+    projectRoot: proj,
+    homeDir: fakeHome,
+  });
+  const resA = executeActions([actA], { lockPath, sourceRepo: fakeRepo });
+  assert.equal(resA.results[0].status, "installed");
+  LINKS.push(sharedTarget);
+  assert.equal(isLink(sharedTarget), true);
+
+  // 2. mock-beta 安裝同一技能到同一 .agents/skills/cross-review → 零 ConflictError，refCount=2
+  const actB = planSkillAction({
+    adapter: mockBeta,
+    scope: "project",
+    mode: "auto",
+    name: "cross-review",
+    version: "1.2.0",
+    sourceDir: srcDir,
+    projectRoot: proj,
+    homeDir: fakeHome,
+  });
+  const resB = executeActions([actB], { lockPath, sourceRepo: fakeRepo });
+  assert.equal(resB.results[0].status, "installed");
+  assert.equal(resB.results[0].sharedRefCount, 2);
+  assert.equal(readLockfile(lockPath).data.entries.length, 2);
+
+  // 3. 卸載 mock-alpha → 磁碟目標保留（retainedByRefs=1）
+  const unA = executeUninstall({ lockPath, harness: "mock-alpha", scope: "project" });
+  assert.equal(unA.results[0].status, "uninstalled");
+  assert.equal(unA.results[0].removed, 0);
+  assert.equal(unA.results[0].retainedByRefs, 1);
+  assert.equal(isLink(sharedTarget), true, "仍有另一個 harness 引用，不可刪除磁碟目標");
+  assert.equal(readLockfile(lockPath).data.entries.length, 1);
+
+  // 4. 卸載 mock-beta → 參考計數歸零，磁碟目標乾淨移除
+  const unB = executeUninstall({ lockPath, harness: "mock-beta", scope: "project" });
+  assert.equal(unB.results[0].status, "uninstalled");
+  assert.equal(unB.results[0].removed, 1);
+  assert.equal(isLink(sharedTarget), false, "引用歸零後必須乾淨移除磁碟目標");
+  assert.equal(readLockfile(lockPath).data.entries.length, 0);
+});
+
+test("M1 doctor：D0 先報路徑與宿主狀態 ＋ D7 深度／SKILL.md 實體／native_first 遮蔽／requiresProjectTrust 檢查", () => {
+  const fakeRepo = makeTempRepoCopy();
+  const scratch = tmp("inst-e2e-d0d7-");
+  const proj = join(scratch, "proj");
+  const fakeHome = join(scratch, "home");
+  mkdirSync(proj, { recursive: true });
+  mkdirSync(fakeHome, { recursive: true });
+  const lockPath = join(proj, ".agents", ".siltloop-lock.json");
+
+  const mockNativeFirstTrust = {
+    id: "mock-pi",
+    capabilities: {
+      projectSkillsDir: ".agents/skills",
+      nativeProjectSkillsDir: ".mock-pi/skills",
+      userSkillsDir: "~/.agents/skills",
+      defaultSkillScope: "project",
+      nativeVsAgentsPrecedence: "native_first",
+      defaultSkillMode: "copy",
+      supportsJunction: "unverified",
+      maxSkillDepth: 1,
+      requiresProjectTrust: true,
+    },
+    detect({ homeDir = fakeHome } = {}) {
+      const root = join(homeDir, ".mock-pi");
+      return {
+        id: "mock-pi",
+        installed: existsSync(root),
+        configRoot: root,
+        resolvedFrom: "default_home_missing",
+        skillsDir: join(root, "skills"),
+        pluginsDir: null,
+        probeTrace: [{ source: "default_home", path: root, exists: false, selected: false }],
+      };
+    },
+    plan({ repoRoot, scope = "project", mode = "auto", homeDir = fakeHome, projectRoot = proj }) {
+      const act = planSkillAction({
+        adapter: this,
+        scope,
+        mode,
+        name: "cross-review",
+        version: "1.2.0",
+        sourceDir: join(repoRoot, "skills", "cross-review"),
+        homeDir,
+        projectRoot,
+      });
+      return act ? [act] : [];
+    },
+  };
+
+  const adaptersMap = new Map([["mock-pi", mockNativeFirstTrust]]);
+  const mockHost = () => ({ harness: "mock-pi", running: true, matchedProcesses: ["mock-pi.exe"], checked: true, method: "mock" });
+
+  // 1. 尚無鎖檔時，D0 仍必須排在 D1 之前先報路徑與宿主狀態
+  const docBefore = runDoctor({
+    adapters: adaptersMap,
+    lockPath,
+    repoRoot: fakeRepo,
+    harness: "mock-pi",
+    envOpts: { homeDir: fakeHome, projectRoot: proj },
+    detectHost: mockHost,
+  });
+  assert.equal(docBefore.checks[0].code, "D0");
+  assert.ok(docBefore.checks.some((c) => c.code === "D0" && c.subject === "mock-pi"));
+  assert.ok(docBefore.checks.some((c) => c.code === "D0" && c.subject === "mock-pi:host" && c.message.includes("運行中")));
+  assert.ok(docBefore.paths.harnesses["mock-pi"].probeTrace.length >= 1);
+
+  // 2. 安裝後建立原生目錄同名技能 → D7 應同時通過結構檢查、報 native_first 遮蔽 WARN、報 requiresProjectTrust WARN
+  const acts = mockNativeFirstTrust.plan({ repoRoot: fakeRepo, scope: "project", homeDir: fakeHome, projectRoot: proj });
+  executeActions(acts, { lockPath, sourceRepo: fakeRepo });
+  mkdirSync(join(proj, ".mock-pi", "skills", "cross-review"), { recursive: true });
+  writeFileSync(join(proj, ".mock-pi", "skills", "cross-review", "SKILL.md"), "# native shadow\n");
+
+  const docOk = runDoctor({
+    adapters: adaptersMap,
+    lockPath,
+    repoRoot: fakeRepo,
+    harness: "mock-pi",
+    envOpts: { homeDir: fakeHome, projectRoot: proj },
+    detectHost: mockHost,
+  });
+  assert.equal(docOk.ok, true, JSON.stringify(docOk.checks));
+  assert.ok(docOk.checks.some((c) => c.code === "D7" && c.severity === "PASS" && c.message.includes("實體檔案")));
+  assert.ok(docOk.checks.some((c) => c.code === "D7" && c.severity === "WARN" && c.message.includes("遮蔽")));
+  assert.ok(docOk.checks.some((c) => c.code === "D7" && c.severity === "WARN" && c.message.includes("信任")));
+
+  // 3. 在技能子目錄藏入深層 SKILL.md（違反 maxSkillDepth=1）→ D7 FAIL
+  const installedSkillDir = join(proj, ".agents", "skills", "cross-review");
+  mkdirSync(join(installedSkillDir, "nested-sub"), { recursive: true });
+  writeFileSync(join(installedSkillDir, "nested-sub", "SKILL.md"), "# illegal nested skill\n");
+  const docNested = runDoctor({
+    adapters: adaptersMap,
+    lockPath,
+    repoRoot: fakeRepo,
+    harness: "mock-pi",
+    envOpts: { homeDir: fakeHome, projectRoot: proj },
+    detectHost: mockHost,
+  });
+  assert.equal(docNested.ok, false);
+  assert.ok(docNested.checks.some((c) => c.code === "D7" && c.severity === "FAIL" && c.message.includes("maxSkillDepth=1")));
+  rmSync(join(installedSkillDir, "nested-sub"), { recursive: true, force: true });
+
+  // 4. 若環境允許建立單檔 symlink，驗證單檔 SKILL.md symlink 必觸發 D7 FAIL；否則驗證缺失 SKILL.md 觸發 D7 FAIL
+  const skillMdPath = join(installedSkillDir, "SKILL.md");
+  const realTargetMd = join(scratch, "external-skill.md");
+  writeFileSync(realTargetMd, "# external\n");
+  rmSync(skillMdPath, { force: true });
+  let createdFileSymlink = false;
+  try {
+    symlinkSync(realTargetMd, skillMdPath, "file");
+    createdFileSymlink = true;
+  } catch {
+    createdFileSymlink = false;
+  }
+  const docEntity = runDoctor({
+    adapters: adaptersMap,
+    lockPath,
+    repoRoot: fakeRepo,
+    harness: "mock-pi",
+    envOpts: { homeDir: fakeHome, projectRoot: proj },
+    detectHost: mockHost,
+  });
+  assert.equal(docEntity.ok, false);
+  if (createdFileSymlink) {
+    assert.ok(docEntity.checks.some((c) => c.code === "D7" && c.severity === "FAIL" && c.message.includes("單檔符號連結")));
+  } else {
+    assert.ok(docEntity.checks.some((c) => c.code === "D7" && c.severity === "FAIL" && c.message.includes("缺少 SKILL.md")));
+  }
+});
+
+test("M1 cwd 無關 bin/siltloop.mjs 回歸測試：跨目錄呼叫與經目錄連結呼叫皆正確解析真源與專案根", () => {
+  const h = isolatedHome("inst-e2e-cwd-bin-");
+  const projDir = join(h.scratch, "some-external-project");
+  mkdirSync(projDir, { recursive: true });
+
+  // 1. 以無關專案目錄為 cwd 執行 --scope project install / doctor / uninstall（不傳 --root）
+  const rInst = runBin(["install", "--harness", "antigravity", "--scope", "project", "--only", "cross-review", "--mode", "copy", "--home", h.fakeHome], projDir, h.env);
+  assert.equal(rInst.status, 0, rInst.stderr);
+  assert.equal(existsSync(join(projDir, ".agents", "skills", "cross-review", "SKILL.md")), true);
+
+  const rDoc = runBin(["doctor", "--harness", "antigravity", "--scope", "project", "--home", h.fakeHome], projDir, h.env);
+  assert.equal(rDoc.status, 0, rDoc.stderr);
+  const docJson = JSON.parse(rDoc.stdout);
+  assert.equal(docJson.checks[0].code, "D0");
+  assert.equal(docJson.ok, true);
+
+  const rUninst = runBin(["uninstall", "--harness", "antigravity", "--scope", "project", "--home", h.fakeHome], projDir, h.env);
+  assert.equal(rUninst.status, 0, rUninst.stderr);
+  assert.equal(existsSync(join(projDir, ".agents", "skills", "cross-review", "SKILL.md")), false);
+
+  // 2. 經由指向 bin/ 的目錄連結呼叫（模擬 npm link 全域入口）且 cwd 為無關目錄
+  const linkedBinDir = join(h.scratch, "global-bin-link");
+  createDirLink(join(REAL_REPO, "bin"), linkedBinDir);
+  LINKS.push(linkedBinDir);
+  const rViaLink = spawnSync(
+    process.execPath,
+    [join(linkedBinDir, "siltloop.mjs"), "list", "--home", h.fakeHome, "--json"],
+    { cwd: h.scratch, env: h.env, encoding: "utf-8" },
+  );
+  assert.equal(rViaLink.status, 0, rViaLink.stderr);
+  const listOut = JSON.parse(rViaLink.stdout);
+  assert.equal(listOut.harnesses[0].id, "antigravity");
+  assert.ok(Array.isArray(listOut.harnesses[0].probeTrace) && listOut.harnesses[0].probeTrace.length >= 2);
 });

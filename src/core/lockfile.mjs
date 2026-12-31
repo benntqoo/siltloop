@@ -1,7 +1,7 @@
 // src/core/lockfile.mjs — 獨立鎖檔讀寫（預設 ~/.agents/.siltloop-lock.json，與 npx skills 隔離）。
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { atomicWriteFile } from "./fs-ops.mjs";
 
 export const LOCK_SCHEMA_VERSION = 1;
@@ -82,4 +82,28 @@ export function upsertEntry(lockData, entry) {
 
 export function removeEntry(lockData, id) {
   return { ...lockData, entries: (lockData.entries ?? []).filter((e) => e.id !== id) };
+}
+
+/** 規範化目標路徑以比對共享目標（Windows 不分大小寫）。 */
+export function normalizeTargetPath(targetPath) {
+  if (!targetPath) return "";
+  const abs = resolve(targetPath);
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+
+export function sameTargetPath(a, b) {
+  if (!a || !b) return false;
+  return normalizeTargetPath(a) === normalizeTargetPath(b);
+}
+
+/** 列出鎖檔中所有指向同一 targetPath 的條目（供專案級 .agents/skills/ 共享參考計數使用）。 */
+export function findEntriesByTargetPath(lockData, targetPath) {
+  const norm = normalizeTargetPath(targetPath);
+  if (!norm) return [];
+  return (lockData?.entries ?? []).filter((e) => normalizeTargetPath(e.targetPath) === norm);
+}
+
+/** 計算同一 targetPath 的引用次數（可排除指定 entry id）。 */
+export function countTargetRefs(lockData, targetPath, { excludeId = null } = {}) {
+  return findEntriesByTargetPath(lockData, targetPath).filter((e) => !excludeId || e.id !== excludeId).length;
 }

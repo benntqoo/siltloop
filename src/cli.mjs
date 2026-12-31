@@ -210,7 +210,8 @@ function printHuman(res) {
   }
   if (p.cmd === "list") {
     for (const h of p.harnesses) {
-      console.log(`[${h.id}] installed=${h.installed} root=${h.configRoot}`);
+      const from = h.resolvedFrom ? ` from=${h.resolvedFrom}` : "";
+      console.log(`[${h.id}] installed=${h.installed} root=${h.configRoot}${from}`);
       for (const c of h.components) {
         console.log(`  - ${c.kind}:${c.name}@${c.version} (${c.mode})${c.degraded.length ? ` [DEGRADED: ${c.degraded.join("; ")}]` : ""}`);
       }
@@ -236,7 +237,13 @@ function printHuman(res) {
   }
   console.log(`[${p.cmd}]${p.dryRun ? " (DRY-RUN)" : ""} lock=${p.lockPath}`);
   for (const r of p.results ?? []) {
-    console.log(`  - ${r.status.padEnd(15)} ${r.id} (${r.mode ?? "-"}) → ${r.targetPath ?? ""}`);
+    const tags = [
+      ...(r.hotUpdated ? ["HOT-UPDATE"] : []),
+      ...(r.sharedRefCount > 1 ? [`SHARED refs=${r.sharedRefCount}`] : []),
+      ...(r.retainedByRefs > 0 ? [`RETAINED refs=${r.retainedByRefs}`] : []),
+    ];
+    const tagStr = tags.length ? ` [${tags.join(" ")}]` : "";
+    console.log(`  - ${r.status.padEnd(15)} ${r.id} (${r.mode ?? "-"}) → ${r.targetPath ?? ""}${tagStr}`);
     if (r.degraded?.length) console.log(`      DEGRADED: ${r.degraded.join("；")}`);
   }
 }

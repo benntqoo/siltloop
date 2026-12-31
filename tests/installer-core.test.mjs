@@ -9,6 +9,7 @@ import {
   atomicWriteFile,
   backupFile,
   createDirLink,
+  hotUpdateDirectoryFiles,
   isLink,
   removeLinkOnly,
   removeOwnedFiles,
@@ -16,14 +17,18 @@ import {
   resolveLinkTarget,
 } from "../src/core/fs-ops.mjs";
 import { hashDirectory, hashFileMap } from "../src/core/hash.mjs";
+import { detectRunningHost, isLockError } from "../src/core/host-detect.mjs";
 import {
+  countTargetRefs,
   defaultLockPath,
+  findEntriesByTargetPath,
   findLegacyLockfiles,
   readLockfile,
   removeEntry,
   upsertEntry,
   writeLockfile,
 } from "../src/core/lockfile.mjs";
+import { planSkillAction, resolveSkillMode, resolveSkillTargetDir } from "../src/core/planner.mjs";
 
 const MADE = [];
 const LINKS = [];
@@ -239,4 +244,165 @@ test("N4 findLegacyLockfiles：回報與 lockPath 同目錄、實際存在的舊
 
   // lockPath 本身就沿用舊名時（使用者以 --lock 指定），不算殘留。
   assert.deepEqual(findLegacyLockfiles(projectLegacy), [userLegacy]);
+});
+
+test("M1 host-detect：isLockError 辨識 EPERM/EBUSY；detectRunningHost 比對宿主進程並安全退化", () => {
+  assert.equal(isLockError({ code: "EPERM" }), true);
+  assert.equal(isLockError({ code: "EBUSY" }), true);
+  assert.equal(isLockError({ code: "ENOENT" }), false);
+  assert.equal(isLockError(null), false);
+
+  const running = detectRunningHost("antigravity", {
+    listProcesses: () => ({ ok: true, method: "mock", names: ["node.exe", "Antigravity.exe", "antigravity.exe"] }),
+  });
+  assert.equal(running.running, true);
+  assert.equal(running.checked, true);
+  assert.deepEqual(running.matchedProcesses, ["Antigravity.exe"]);
+
+  const stopped = detectRunningHost("antigravity", {
+    listProcesses: () => ({ ok: true, method: "mock", names: ["node.exe", "explorer.exe"] }),
+  });
+  assert.equal(stopped.running, false);
+  assert.equal(stopped.checked, true);
+  assert.deepEqual(stopped.matchedProcesses, []);
+
+  const failed = detectRunningHost("antigravity", {
+    listProcesses: () => ({ ok: false, method: "mock", names: [], error: "timeout" }),
+  });
+  assert.equal(failed.running, false);
+  assert.equal(failed.checked, false);
+  assert.equal(failed.error, "timeout");
+
+  const unknown = detectRunningHost("no-such-host", {
+    listProcesses: () => ({ ok: true, method: "mock", names: ["Antigravity.exe"] }),
+  });
+  assert.equal(unknown.running, false);
+  assert.equal(unknown.checked, false);
+});
+
+test("M1 hotUpdateDirectoryFiles：逐檔原子熱更新、保留未登記檔、單檔 EPERM/EBUSY 失敗全量回滾", () => {
+  const d = tmp("inst-hot-");
+  const target = join(d, "plugin");
+  mkdirSync(join(target, "sub"), { recursive: true });
+  writeFileSync(join(target, "a.txt"), "old-a");
+  writeFileSync(join(target, "b.txt"), "same-b");
+  writeFileSync(join(target, "stale.txt"), "stale");
+  writeFileSync(join(target, "user-unowned.txt"), "precious");
+
+  // 正常熱更新：a.txt 更新、b.txt 內容未變跳過、sub/c.txt 新增、stale.txt 清除、未登記檔保留
+  const res = hotUpdateDirectoryFiles({
+    targetDir: target,
+    files: { "a.txt": "new-a", "b.txt": "same-b", "sub/c.txt": "new-c" },
+    prevOwnedFiles: ["a.txt", "b.txt", "stale.txt"],
+  });
+  assert.equal(res.hotUpdated, true);
+  assert.deepEqual(res.updatedFiles, ["a.txt", "sub/c.txt"]);
+  assert.deepEqual(res.skippedFiles, ["b.txt"]);
+  assert.deepEqual(res.removedStale, ["stale.txt"]);
+  assert.equal(readFileSync(join(target, "a.txt"), "utf-8"), "new-a");
+  assert.equal(readFileSync(join(target, "sub", "c.txt"), "utf-8"), "new-c");
+  assert.equal(existsSync(join(target, "stale.txt")), false);
+  assert.equal(readFileSync(join(target, "user-unowned.txt"), "utf-8"), "precious");
+
+  // 反向：越界路徑與連結根目錄皆拒絕且不改動磁碟
+  assert.throws(
+    () =>
+      hotUpdateDirectoryFiles({
+        targetDir: target,
+        files: { "../escape.txt": "bad" },
+        prevOwnedFiles: ["a.txt"],
+      }),
+    /越界/,
+  );
+  assert.equal(existsSync(join(d, "escape.txt")), false);
+});
+
+test("M1 hotUpdateDirectoryFiles 單檔 EPERM/EBUSY 失敗完整回滾（真實 rename 第一檔、第二檔失敗）", async () => {
+  const { renameSync: realRenameSync } = await import("node:fs");
+  const d = tmp("inst-hot-rb-");
+  const target = join(d, "plugin");
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, "a.txt"), "orig-a");
+  writeFileSync(join(target, "b.txt"), "orig-b");
+  writeFileSync(join(target, "keep.txt"), "user-keep");
+
+  let calls = 0;
+  let caught = null;
+  try {
+    hotUpdateDirectoryFiles({
+      targetDir: target,
+      files: { "a.txt": "next-a", "b.txt": "next-b", "new-only.txt": "fresh" },
+      prevOwnedFiles: ["a.txt", "b.txt"],
+      ops: {
+        renameSync(from, to) {
+          calls += 1;
+          if (calls === 2) {
+            const e = new Error("EPERM: operation not permitted");
+            e.code = "EPERM";
+            throw e;
+          }
+          return realRenameSync(from, to);
+        },
+      },
+    });
+  } catch (err) {
+    caught = err;
+  }
+
+  assert.ok(caught, "第二檔 EPERM 必須拋錯");
+  assert.equal(caught.code, "EPERM");
+  assert.equal(caught.rolledBack, true);
+  assert.equal(readFileSync(join(target, "a.txt"), "utf-8"), "orig-a", "第一檔已寫入必須回滾至原內容");
+  assert.equal(readFileSync(join(target, "b.txt"), "utf-8"), "orig-b", "第二檔應維持原內容");
+  assert.equal(existsSync(join(target, "new-only.txt")), false, "未寫入的新檔不應存在");
+  assert.equal(readFileSync(join(target, "keep.txt"), "utf-8"), "user-keep", "未登記檔必須完好");
+  assert.equal(readdirSync(target).some((n) => n.includes(".tmp.")), false, "不可遺留 .tmp 暫存檔");
+});
+
+test("M1 lockfile 共享目標參考計數 ＋ planner 依 capabilities 驅動技能落點與預設模式", () => {
+  const d = tmp("inst-cap-plan-");
+  const proj = join(d, "proj");
+  const home = join(d, "home");
+  const srcSkill = join(d, "src-skill");
+  mkdirSync(srcSkill, { recursive: true });
+  writeFileSync(join(srcSkill, "SKILL.md"), "---\nname: demo\n---\n# Demo\n");
+
+  // lockfile 參考計數
+  const sharedPath = join(proj, ".agents", "skills", "demo");
+  let lock = { schemaVersion: 1, entries: [] };
+  lock = upsertEntry(lock, { id: "a:project:skill:demo", targetPath: sharedPath });
+  lock = upsertEntry(lock, { id: "b:project:skill:demo", targetPath: sharedPath });
+  assert.equal(findEntriesByTargetPath(lock, sharedPath).length, 2);
+  assert.equal(countTargetRefs(lock, sharedPath), 2);
+  assert.equal(countTargetRefs(lock, sharedPath, { excludeId: "a:project:skill:demo" }), 1);
+
+  // capabilities 驅動落點與 defaultSkillMode
+  const wbCaps = {
+    projectSkillsDir: ".workbuddy/skills",
+    userSkillsDir: "~/.workbuddy/skills",
+    defaultSkillScope: "project",
+    defaultSkillMode: "copy",
+  };
+  assert.equal(resolveSkillTargetDir({ capabilities: wbCaps, scope: "project", projectRoot: proj }), join(proj, ".workbuddy", "skills"));
+  assert.equal(resolveSkillTargetDir({ capabilities: wbCaps, scope: "user", homeDir: home }), join(home, ".workbuddy", "skills"));
+  assert.equal(resolveSkillMode({ capabilities: wbCaps, mode: "auto" }), "copy");
+  assert.equal(resolveSkillMode({ capabilities: wbCaps, mode: "junction" }), "junction");
+
+  const actAuto = planSkillAction({
+    adapter: { id: "workbuddy-mock", capabilities: wbCaps },
+    scope: "project",
+    mode: "auto",
+    name: "demo",
+    version: "1.0.0",
+    sourceDir: srcSkill,
+    projectRoot: proj,
+    homeDir: home,
+  });
+  assert.equal(actAuto.mode, "copy");
+  assert.equal(actAuto.targetPath, join(proj, ".workbuddy", "skills", "demo"));
+  assert.ok(actAuto.files["SKILL.md"]);
+
+  // 不支援 projectSkillsDir 時回 null
+  const noProjCaps = { projectSkillsDir: null, userSkillsDir: "~/.agents/skills", defaultSkillMode: "junction" };
+  assert.equal(resolveSkillTargetDir({ capabilities: noProjCaps, scope: "project", projectRoot: proj }), null);
 });

@@ -1,20 +1,26 @@
-// src/core/planner.mjs — 交易式預檢（R2）＋暫存原子切換（R4）＋裝態漂移修復（R5）＋owned-only 卸載。
+// src/core/planner.mjs — 交易式預檢（R2）＋暫存原子切換（R4）＋EPERM/EBUSY 逐檔熱更新＋共享參考計數＋能力驅動技能落點＋裝態漂移修復（R5）＋owned-only 卸載。
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import {
   createDirLink,
   formatBackupStamp,
+  hotUpdateDirectoryFiles,
   isLink,
   removeLinkOnly,
   removeOwnedFiles,
   resolveInsideBase,
   resolveLinkTarget,
 } from "./fs-ops.mjs";
-import { codePointSort, hashDirectory, hashFileMap } from "./hash.mjs";
+import { codePointSort, hashDirectory, hashFileMap, walkRelativeFiles } from "./hash.mjs";
+import { isLockError } from "./host-detect.mjs";
 import {
   LEGACY_LOCK_HINT,
+  countTargetRefs,
   entryId,
+  findEntriesByTargetPath,
   findLegacyLockfiles,
+  normalizeTargetPath,
   readLockfile,
   removeEntry,
   upsertEntry,
@@ -31,6 +37,90 @@ export class ConflictError extends Error {
 
 const samePath = (a, b) =>
   process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
+
+/** 依 adapter.capabilities 決定技能根目錄（projectSkillsDir / userSkillsDir），保留 configRoot 顯式覆寫。 */
+export function resolveSkillTargetDir({
+  capabilities,
+  scope = "project",
+  homeDir = homedir(),
+  configRoot = null,
+  projectRoot = process.cwd(),
+}) {
+  if (scope === "project") {
+    const rel = capabilities?.projectSkillsDir;
+    if (!rel) return null;
+    return join(projectRoot, ...rel.split("/"));
+  }
+  const userDir = capabilities?.userSkillsDir;
+  if (!userDir) return null;
+  if (configRoot && userDir === "~/.gemini/config/skills") {
+    return join(configRoot, "skills");
+  }
+  if (userDir.startsWith("~/")) {
+    return join(homeDir, ...userDir.slice(2).split("/"));
+  }
+  return resolve(userDir);
+}
+
+/** 依 adapter.capabilities.defaultSkillMode 決定 --mode auto 的落盤模式；顯式 copy/junction 一律覆寫。 */
+export function resolveSkillMode({ capabilities, mode = "auto" }) {
+  if (mode === "copy" || mode === "junction") return mode;
+  return capabilities?.defaultSkillMode ?? "junction";
+}
+
+/** 依 adapter.capabilities 產出單一技能的標準計畫動作。 */
+export function planSkillAction({
+  adapter,
+  scope = null,
+  mode = "auto",
+  name,
+  version,
+  sourceDir,
+  homeDir = homedir(),
+  configRoot = null,
+  projectRoot = process.cwd(),
+  degraded = [],
+}) {
+  const effectiveScope = scope ?? adapter?.capabilities?.defaultSkillScope ?? "project";
+  const skillsRoot = resolveSkillTargetDir({
+    capabilities: adapter?.capabilities,
+    scope: effectiveScope,
+    homeDir,
+    configRoot,
+    projectRoot,
+  });
+  if (!skillsRoot) return null;
+
+  const skillMode = resolveSkillMode({ capabilities: adapter?.capabilities, mode });
+  const sourceSha256 = hashDirectory(sourceDir);
+  const act = {
+    harness: adapter.id,
+    scope: effectiveScope,
+    kind: "skill",
+    name,
+    version,
+    mode: skillMode,
+    targetPath: join(skillsRoot, name),
+    sourceSha256,
+    degraded,
+  };
+  if (skillMode === "junction") {
+    act.linkTarget = sourceDir;
+    act.renderedSha256 = sourceSha256;
+  } else {
+    const files = {};
+    for (const rel of walkRelativeFiles(sourceDir)) {
+      files[rel] = readFileSync(join(sourceDir, ...rel.split("/")));
+    }
+    act.files = files;
+    act.renderedSha256 = hashFileMap(files);
+  }
+  return act;
+}
+
+function isSharedSkillCompatible(act, peers) {
+  return act.kind === "skill" && peers.length > 0 && peers.every((p) => p.kind === "skill" && p.name === act.name);
+}
 
 function isInstallDrifted(prev) {
   if (!prev) return false;
@@ -103,20 +193,24 @@ function collidesWithPlannedFile(rel, nextSet) {
 }
 
 /** 執行單一或多個計畫動作（install / update 共用）。 */
-export function executeActions(actions, { lockPath, sourceRepo, dryRun = false, force = false, updateOnly = false }) {
+export function executeActions(
+  actions,
+  { lockPath, sourceRepo, dryRun = false, force = false, updateOnly = false, fsOps = {} },
+) {
   const loaded = readLockfile(lockPath, sourceRepo);
   if (loaded.error) throw new Error(loaded.error);
   let lock = loaded.data;
 
   // R2：交易式唯讀預檢 —— 先掃完全部動作再動手寫任何檔案，確保 exit 3 零孤兒副作用
   const prepared = [];
+  const batchTargets = new Map();
   for (const act of actions) {
     const id = entryId(act);
     const prev = lock.entries.find((e) => e.id === id) ?? null;
 
     if (updateOnly) {
       if (!prev) {
-        prepared.push({ act, id, prev, skipStatus: "skipped", skipReason: "尚未安裝（update 只更新已裝項目）" });
+        prepared.push({ act, id, prev, isShared: false, skipStatus: "skipped", skipReason: "尚未安裝（update 只更新已裝項目）" });
         continue;
       }
       const drifted = isInstallDrifted(prev);
@@ -127,13 +221,22 @@ export function executeActions(actions, { lockPath, sourceRepo, dryRun = false, 
         prev.renderedSha256 === act.renderedSha256 &&
         !drifted
       ) {
-        prepared.push({ act, id, prev, skipStatus: "unchanged", skipReason: "源、渲染與安裝態雜湊皆已對齊" });
+        prepared.push({ act, id, prev, isShared: false, skipStatus: "unchanged", skipReason: "源、渲染與安裝態雜湊皆已對齊" });
         continue;
       }
     }
 
+    const normTarget = normalizeTargetPath(act.targetPath);
+    const lockPeers = findEntriesByTargetPath(lock, act.targetPath).filter((e) => e.id !== id);
+    const batchPeer = batchTargets.get(normTarget);
+    const sharedWithLock = isSharedSkillCompatible(act, lockPeers);
+    const sharedWithBatch = Boolean(
+      batchPeer && act.kind === "skill" && batchPeer.kind === "skill" && batchPeer.name === act.name,
+    );
+    const isShared = sharedWithLock || sharedWithBatch;
+
     const targetExists = existsSync(act.targetPath) || isLink(act.targetPath);
-    if (targetExists && !prev && !force) {
+    if (targetExists && !prev && !force && !isShared) {
       // 衝突又留有舊版鎖檔：多半是舊 harness 裝的 —— 提示先遷移，而不是讓人習慣性地 --force 硬蓋。
       const legacyHint = findLegacyLockfiles(lockPath).length ? `；${LEGACY_LOCK_HINT}` : "";
       throw new ConflictError(`目標位置已存在且未登記於鎖檔（請確認或加 --force${legacyHint}）：${act.targetPath}`);
@@ -144,12 +247,14 @@ export function executeActions(actions, { lockPath, sourceRepo, dryRun = false, 
     if (act.mode === "junction" && prev && prev.mode === "copy" && hasUnownedFiles(act.targetPath, prev.ownedFiles) && !force) {
       throw new ConflictError(`目標目錄含未登記檔案，無法從 copy 切換為 junction（請先移走或加 --force）：${act.targetPath}`);
     }
-    prepared.push({ act, id, prev, skipStatus: null });
+    batchTargets.set(normTarget, { kind: act.kind, name: act.name, id });
+    prepared.push({ act, id, prev, isShared, skipStatus: null });
   }
 
+  const doDirRename = fsOps.renameDirSync ?? renameSync;
   const results = [];
   for (const item of prepared) {
-    const { act, id, prev, skipStatus, skipReason } = item;
+    const { act, id, prev, isShared, skipStatus, skipReason } = item;
     if (skipStatus) {
       results.push({ id, status: skipStatus, reason: skipReason });
       continue;
@@ -165,23 +270,34 @@ export function executeActions(actions, { lockPath, sourceRepo, dryRun = false, 
         fileCount: act.mode === "copy" ? Object.keys(act.files ?? {}).length : 0,
         linkTarget: act.mode === "junction" ? act.linkTarget : null,
         degraded: act.degraded ?? [],
+        ...(isShared ? { shared: true } : {}),
       });
       continue;
     }
 
     if (act.mode === "junction") {
-      if (isLink(act.targetPath)) {
-        removeLinkOnly(act.targetPath);
-      } else if (existsSync(act.targetPath)) {
-        if (prev && prev.mode === "copy") {
-          removeOwnedFiles(act.targetPath, prev.ownedFiles ?? []);
+      const existingHealthyShared =
+        isShared &&
+        isLink(act.targetPath) &&
+        (() => {
+          const resolved = resolveLinkTarget(act.targetPath);
+          return Boolean(resolved && samePath(resolved, act.linkTarget));
+        })();
+
+      if (!existingHealthyShared) {
+        if (isLink(act.targetPath)) {
+          removeLinkOnly(act.targetPath);
+        } else if (existsSync(act.targetPath)) {
+          if (prev && prev.mode === "copy") {
+            removeOwnedFiles(act.targetPath, prev.ownedFiles ?? []);
+          }
+          if (existsSync(act.targetPath)) {
+            if (force) rmSync(act.targetPath, { recursive: true, force: true });
+            else throw new ConflictError(`目標位置仍有殘留檔案，無法建立連結：${act.targetPath}`);
+          }
         }
-        if (existsSync(act.targetPath)) {
-          if (force) rmSync(act.targetPath, { recursive: true, force: true });
-          else throw new ConflictError(`目標位置仍有殘留檔案，無法建立連結：${act.targetPath}`);
-        }
+        createDirLink(act.linkTarget, act.targetPath);
       }
-      createDirLink(act.linkTarget, act.targetPath);
 
       const entry = {
         id,
@@ -203,46 +319,79 @@ export function executeActions(actions, { lockPath, sourceRepo, dryRun = false, 
         updatedAt: new Date().toISOString(),
       };
       lock = upsertEntry(lock, entry);
-      results.push({ id, status: prev ? "updated" : "installed", mode: "junction", targetPath: act.targetPath, degraded: entry.degraded });
+      const refCount = countTargetRefs(lock, act.targetPath);
+      results.push({
+        id,
+        status: prev ? "updated" : "installed",
+        mode: "junction",
+        targetPath: act.targetPath,
+        degraded: entry.degraded,
+        ...(refCount > 1 ? { sharedRefCount: refCount } : {}),
+      });
       continue;
     }
 
-    // R4 + N1：copy 模式先暫存驗證，並把目標目錄內的未登記使用者檔（含 .git / node_modules 與未登記目錄 --force）
-    // 複製進暫存夾，再統一做整目錄原子切換（失敗自動回滾），確保不刪未登記檔且無半新半舊狀態。
+    // R4 + N1 + M1：copy 模式先暫存驗證；若共享目標已存在且雜湊完全一致可直接復用；
+    // 否則優先整目錄原子切換，遇 EPERM/EBUSY 鎖定自動退回逐檔原子熱更新（含單檔失敗回滾）。
     const { stageDir, ownedFiles, renderedSha256 } = stageCopyFiles(act);
-    const bakDir = `${act.targetPath}.bak-${formatBackupStamp()}-${process.pid}`;
-    let movedOld = false;
-    try {
-      if (existsSync(act.targetPath) && !isLink(act.targetPath)) {
-        const prevOwnedSet = new Set(prev?.mode === "copy" ? prev.ownedFiles ?? [] : []);
-        const nextSet = new Set(ownedFiles);
-        const unowned = walkAllEntriesNoSkip(act.targetPath).filter(
-          (rel) => !prevOwnedSet.has(rel) && !collidesWithPlannedFile(rel, nextSet),
-        );
-        for (const rel of unowned) {
-          const srcAbs = resolveInsideBase(act.targetPath, rel);
-          const dstAbs = resolveInsideBase(stageDir, rel);
-          if (!srcAbs || !dstAbs) continue;
-          mkdirSync(dirname(dstAbs), { recursive: true });
-          cpSync(srcAbs, dstAbs, { verbatimSymlinks: true });
-        }
-      }
+    const existingIdenticalShared =
+      isShared &&
+      existsSync(act.targetPath) &&
+      !isLink(act.targetPath) &&
+      hashDirectory(act.targetPath, ownedFiles) === renderedSha256;
 
-      if (isLink(act.targetPath)) {
-        removeLinkOnly(act.targetPath);
-      } else if (existsSync(act.targetPath)) {
-        renameSync(act.targetPath, bakDir);
-        movedOld = true;
-      }
-      mkdirSync(dirname(act.targetPath), { recursive: true });
-      renameSync(stageDir, act.targetPath);
-      if (movedOld) rmSync(bakDir, { recursive: true, force: true });
-    } catch (err) {
+    let hotUpdated = false;
+    if (existingIdenticalShared) {
       try {
         if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
-        if (movedOld && !existsSync(act.targetPath) && existsSync(bakDir)) renameSync(bakDir, act.targetPath);
       } catch {}
-      throw err;
+    } else {
+      const bakDir = `${act.targetPath}.bak-${formatBackupStamp()}-${process.pid}`;
+      let movedOld = false;
+      try {
+        if (existsSync(act.targetPath) && !isLink(act.targetPath)) {
+          const prevOwnedSet = new Set(prev?.mode === "copy" ? prev.ownedFiles ?? [] : []);
+          const nextSet = new Set(ownedFiles);
+          const unowned = walkAllEntriesNoSkip(act.targetPath).filter(
+            (rel) => !prevOwnedSet.has(rel) && !collidesWithPlannedFile(rel, nextSet),
+          );
+          for (const rel of unowned) {
+            const srcAbs = resolveInsideBase(act.targetPath, rel);
+            const dstAbs = resolveInsideBase(stageDir, rel);
+            if (!srcAbs || !dstAbs) continue;
+            mkdirSync(dirname(dstAbs), { recursive: true });
+            cpSync(srcAbs, dstAbs, { verbatimSymlinks: true });
+          }
+        }
+
+        if (isLink(act.targetPath)) {
+          removeLinkOnly(act.targetPath);
+        } else if (existsSync(act.targetPath)) {
+          doDirRename(act.targetPath, bakDir);
+          movedOld = true;
+        }
+        mkdirSync(dirname(act.targetPath), { recursive: true });
+        renameSync(stageDir, act.targetPath);
+        if (movedOld) rmSync(bakDir, { recursive: true, force: true });
+      } catch (err) {
+        try {
+          if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
+          if (movedOld && !existsSync(act.targetPath) && existsSync(bakDir)) renameSync(bakDir, act.targetPath);
+        } catch {}
+
+        // M1：整目錄 rename 遇 EPERM/EBUSY 句柄占用時，退回逐檔原子熱更新（單檔失敗自動回滾）
+        if (!movedOld && isLockError(err) && existsSync(act.targetPath) && !isLink(act.targetPath)) {
+          hotUpdateDirectoryFiles({
+            targetDir: act.targetPath,
+            files: act.files ?? {},
+            prevOwnedFiles: prev?.mode === "copy" ? prev.ownedFiles ?? [] : [],
+            ops: fsOps,
+          });
+          hotUpdated = true;
+        } else {
+          throw err;
+        }
+      }
     }
 
     const entry = {
@@ -264,6 +413,7 @@ export function executeActions(actions, { lockPath, sourceRepo, dryRun = false, 
       updatedAt: new Date().toISOString(),
     };
     lock = upsertEntry(lock, entry);
+    const refCount = countTargetRefs(lock, act.targetPath);
     results.push({
       id,
       status: prev ? "updated" : "installed",
@@ -271,6 +421,8 @@ export function executeActions(actions, { lockPath, sourceRepo, dryRun = false, 
       targetPath: act.targetPath,
       fileCount: ownedFiles.length,
       degraded: entry.degraded,
+      ...(hotUpdated ? { hotUpdated: true } : {}),
+      ...(refCount > 1 ? { sharedRefCount: refCount } : {}),
     });
   }
 
@@ -282,7 +434,7 @@ export function executeActions(actions, { lockPath, sourceRepo, dryRun = false, 
   return { lockPath, dryRun, results };
 }
 
-/** 嚴格 owned-only 卸載：僅刪除鎖檔中登記的檔案與連結，絕不刪除未登記檔案。 */
+/** 嚴格 owned-only 卸載：僅刪除鎖檔中登記的檔案與連結，共享目標僅於參考計數歸零時才刪除磁碟目標。 */
 export function executeUninstall({ lockPath, harness = null, scope = null, only = null, dryRun = false }) {
   const loaded = readLockfile(lockPath);
   if (loaded.error) throw new Error(loaded.error);
@@ -297,8 +449,11 @@ export function executeUninstall({ lockPath, harness = null, scope = null, only 
   });
 
   const results = [];
+  let simLock = dryRun ? { ...lock, entries: [...lock.entries] } : null;
   for (const e of targets) {
     if (dryRun) {
+      const remainingRefs = countTargetRefs(simLock, e.targetPath, { excludeId: e.id });
+      simLock = removeEntry(simLock, e.id);
       results.push({
         id: e.id,
         status: "would-uninstall",
@@ -306,19 +461,31 @@ export function executeUninstall({ lockPath, harness = null, scope = null, only 
         targetPath: e.targetPath,
         ownedFiles: e.ownedFiles?.length ?? 0,
         ownedLinks: e.ownedLinks?.length ?? 0,
+        ...(remainingRefs > 0 ? { retainedByRefs: remainingRefs } : {}),
       });
       continue;
     }
+
+    const remainingRefs = countTargetRefs(lock, e.targetPath, { excludeId: e.id });
     let removed = 0;
-    if (e.mode === "junction") {
-      for (const l of e.ownedLinks ?? [e.targetPath]) {
-        if (removeLinkOnly(l)) removed += 1;
+    if (remainingRefs === 0) {
+      if (e.mode === "junction") {
+        for (const l of e.ownedLinks ?? [e.targetPath]) {
+          if (removeLinkOnly(l)) removed += 1;
+        }
+      } else {
+        removed = removeOwnedFiles(e.targetPath, e.ownedFiles ?? []);
       }
-    } else {
-      removed = removeOwnedFiles(e.targetPath, e.ownedFiles ?? []);
     }
     lock = removeEntry(lock, e.id);
-    results.push({ id: e.id, status: "uninstalled", mode: e.mode, targetPath: e.targetPath, removed });
+    results.push({
+      id: e.id,
+      status: "uninstalled",
+      mode: e.mode,
+      targetPath: e.targetPath,
+      removed,
+      ...(remainingRefs > 0 ? { retainedByRefs: remainingRefs } : {}),
+    });
   }
 
   if (!dryRun && targets.length > 0) writeLockfile(lockPath, lock);

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { ADAPTERS } from "../src/adapters/index.mjs";
 import { antigravityAdapter } from "../src/adapters/antigravity.mjs";
 import { hashDirectory } from "../src/core/hash.mjs";
 import { buildZcodePayload, translateOutput } from "../src/shims/antigravity-hook.mjs";
@@ -156,4 +157,86 @@ test("antigravity-hook shim（R9+R10）：正常轉譯＋子鉤子非零失敗�
   assert.equal(rSlow.status, 0);
   assert.deepEqual(JSON.parse(rSlow.stdout), {});
   assert.match(rSlow.stderr, /\[antigravity-hook fail_open\].*reason=timeout/);
+});
+
+test("M1 capabilities 契約斷言（docs/spec/adapter-skills-spec.md §2.1）：所有註冊 adapter 必宣告全部技能規格欄位", () => {
+  const VALID_PRECEDENCE = new Set(["same", "agents_first", "native_first", "native_only"]);
+  const VALID_SCOPE = new Set(["project", "user"]);
+  const VALID_MODE = new Set(["junction", "copy"]);
+
+  assert.ok(ADAPTERS.size >= 1, "至少應有一個已註冊 adapter");
+  for (const [id, adapter] of ADAPTERS) {
+    const c = adapter.capabilities;
+    assert.ok(c && typeof c === "object", `${id} 缺少 capabilities`);
+    assert.ok(c.projectSkillsDir === null || typeof c.projectSkillsDir === "string", `${id}.projectSkillsDir 必須為 string | null`);
+    assert.ok(c.userSkillsDir === null || typeof c.userSkillsDir === "string", `${id}.userSkillsDir 必須為 string | null`);
+    assert.ok(VALID_SCOPE.has(c.defaultSkillScope), `${id}.defaultSkillScope 非法：${c.defaultSkillScope}`);
+    assert.ok(VALID_PRECEDENCE.has(c.nativeVsAgentsPrecedence), `${id}.nativeVsAgentsPrecedence 非法：${c.nativeVsAgentsPrecedence}`);
+    assert.ok(VALID_MODE.has(c.defaultSkillMode), `${id}.defaultSkillMode 非法：${c.defaultSkillMode}`);
+    assert.ok(
+      typeof c.supportsJunction === "boolean" || c.supportsJunction === "unverified",
+      `${id}.supportsJunction 必須為 boolean | "unverified"`,
+    );
+    assert.ok(Number.isInteger(c.maxSkillDepth) && c.maxSkillDepth >= 1, `${id}.maxSkillDepth 必須為正整數`);
+    assert.equal(typeof c.requiresProjectTrust, "boolean", `${id}.requiresProjectTrust 必須為 boolean`);
+  }
+
+  // antigravity 具體契約值對齊 §2.2
+  const agy = antigravityAdapter.capabilities;
+  assert.equal(agy.projectSkillsDir, ".agents/skills");
+  assert.equal(agy.userSkillsDir, "~/.gemini/config/skills");
+  assert.equal(agy.defaultSkillScope, "project");
+  assert.equal(agy.nativeVsAgentsPrecedence, "same");
+  assert.equal(agy.defaultSkillMode, "junction");
+  assert.equal(agy.supportsJunction, true);
+  assert.equal(agy.maxSkillDepth, 1);
+  assert.equal(agy.requiresProjectTrust, false);
+});
+
+test("M1 adapter 動態探測（detect / probeTrace）：cli_flag > env > default_home > fallback_home", () => {
+  const scratch = tmp("inst-adp-detect-");
+  const fakeHome = join(scratch, "home");
+  const envCfg = join(scratch, "env-cfg");
+  const cliCfg = join(scratch, "cli-cfg");
+  mkdirSync(fakeHome, { recursive: true });
+
+  // 1. 全空時 installed=false，resolvedFrom=default_home_missing，probeTrace 有記錄
+  const d0 = antigravityAdapter.detect({ homeDir: fakeHome, env: {} });
+  assert.equal(d0.installed, false);
+  assert.equal(d0.resolvedFrom, "default_home_missing");
+  assert.ok(Array.isArray(d0.probeTrace) && d0.probeTrace.length >= 2);
+
+  // 2. 僅有 ~/.gemini/antigravity 時 fallback_home 命中（installed=true）
+  mkdirSync(join(fakeHome, ".gemini", "antigravity"), { recursive: true });
+  const dFb = antigravityAdapter.detect({ homeDir: fakeHome, env: {} });
+  assert.equal(dFb.installed, true);
+  assert.ok(dFb.probeTrace.some((p) => p.source === "fallback_home" && p.exists === true));
+
+  // 3. ~/.gemini/config 存在時 default_home 獲選
+  mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+  const dDef = antigravityAdapter.detect({ homeDir: fakeHome, env: {} });
+  assert.equal(dDef.installed, true);
+  assert.equal(dDef.resolvedFrom, "default_home");
+  assert.equal(dDef.configRoot, join(fakeHome, ".gemini", "config"));
+
+  // 4. ANTIGRAVITY_CONFIG_ROOT 環境變數存在時優先於 default_home
+  mkdirSync(envCfg, { recursive: true });
+  const dEnv = antigravityAdapter.detect({ homeDir: fakeHome, env: { ANTIGRAVITY_CONFIG_ROOT: envCfg } });
+  assert.equal(dEnv.installed, true);
+  assert.equal(dEnv.resolvedFrom, "env");
+  assert.equal(dEnv.configRoot, envCfg);
+  assert.ok(dEnv.probeTrace.some((p) => p.source === "env" && p.selected === true));
+
+  // 5. 顯式 --config-root（cli_flag）最高優先級
+  mkdirSync(cliCfg, { recursive: true });
+  const dCli = antigravityAdapter.detect({
+    homeDir: fakeHome,
+    configRoot: cliCfg,
+    env: { ANTIGRAVITY_CONFIG_ROOT: envCfg },
+    projectRoot: scratch,
+  });
+  assert.equal(dCli.installed, true);
+  assert.equal(dCli.resolvedFrom, "cli_flag");
+  assert.equal(dCli.configRoot, cliCfg);
+  assert.ok(dCli.probeTrace.some((p) => p.source === "project_skills"));
 });

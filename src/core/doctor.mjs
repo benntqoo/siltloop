@@ -1,19 +1,96 @@
-// src/core/doctor.mjs — 跨 harness 診斷（D1–D6，支援 user/project scope 與 ownedFiles 包含性檢查）。唯讀。
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+// src/core/doctor.mjs — 跨 harness 診斷（D0 路徑與宿主進程先行、D1–D6、D7 技能結構／遮蔽／信任守衛）。唯讀。
+import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
 import { isLink, resolveInsideBase, resolveLinkTarget } from "./fs-ops.mjs";
 import { hashDirectory } from "./hash.mjs";
+import { detectRunningHost } from "./host-detect.mjs";
 import { LEGACY_LOCK_HINT, LEGACY_RESIDUAL_HINT, findLegacyLockfiles, readLockfile } from "./lockfile.mjs";
+import { resolveSkillTargetDir } from "./planner.mjs";
 
 const samePath = (a, b) =>
   process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
 
-export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpts = {}, fixDryRun = false }) {
+const SKIP_NESTED_DIRS = new Set([".git", "node_modules", ".mimosa", "__pycache__"]);
+
+/** 掃描技能目錄子層是否存在巢狀 SKILL.md（深度 > 1），不跟隨符號連結。 */
+function findNestedSkillMds(rootDir, currentDir = rootDir, depth = 0) {
+  if (!existsSync(currentDir)) return [];
+  const found = [];
+  let entries;
+  try {
+    entries = readdirSync(currentDir);
+  } catch {
+    return [];
+  }
+  for (const name of entries) {
+    if (SKIP_NESTED_DIRS.has(name)) continue;
+    const abs = join(currentDir, name);
+    let st;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      found.push(...findNestedSkillMds(rootDir, abs, depth + 1));
+    } else if (depth >= 1 && name === "SKILL.md") {
+      found.push(relative(rootDir, abs).split(sep).join("/"));
+    }
+  }
+  return found;
+}
+
+function selectTargetAdapters(adapters, harness) {
+  if (!harness || harness === "all") return [...adapters.values()];
+  const ids = harness.split(",").map((s) => s.trim()).filter(Boolean);
+  return ids.map((id) => adapters.get(id)).filter(Boolean);
+}
+
+export function runDoctor({
+  adapters,
+  lockPath,
+  repoRoot,
+  harness = null,
+  envOpts = {},
+  fixDryRun = false,
+  detectHost = detectRunningHost,
+}) {
   const checks = [];
   const fixSuggestions = [];
   const push = (code, severity, subject, message) => checks.push({ code, severity, subject, message });
   // 警告數一律由 checks 推導，三條返回路徑才不會各算各的。
   const warnCount = () => checks.filter((c) => c.severity === "WARN").length;
+
+  // D0：先報路徑、探測來源與宿主進程狀態（即使尚未建立鎖檔或鎖檔損毀也要先回報）
+  const detections = {};
+  const hostStatus = {};
+  push("D0", "INFO", "siltloop", `repoRoot=${repoRoot}，lockPath=${lockPath}`);
+  for (const adapter of selectTargetAdapters(adapters, harness)) {
+    if (typeof adapter.detect === "function") {
+      const det = adapter.detect(envOpts);
+      detections[adapter.id] = det;
+      push(
+        "D0",
+        "INFO",
+        adapter.id,
+        `configRoot=${det.configRoot}（from=${det.resolvedFrom ?? "default"}，installed=${det.installed}），skillsDir=${det.skillsDir ?? "-"}，pluginsDir=${det.pluginsDir ?? "-"}`,
+      );
+    }
+    const hs = detectHost(adapter.id);
+    hostStatus[adapter.id] = hs;
+    if (hs.running) {
+      push(
+        "D0",
+        "INFO",
+        `${adapter.id}:host`,
+        `宿主進程運行中（${hs.matchedProcesses.join(", ")}）—— 更新將自動啟用 EPERM/EBUSY 逐檔原子熱更新`,
+      );
+    } else if (hs.checked) {
+      push("D0", "INFO", `${adapter.id}:host`, `未偵測到宿主運行中（${hs.method}）`);
+    }
+  }
+  const pathsSummary = { repoRoot, lockPath, harnesses: detections };
 
   // 同目錄留有舊版鎖檔時提示遷移，避免舊→新交接靜默空轉
   const legacyFiles = findLegacyLockfiles(lockPath);
@@ -27,10 +104,15 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
       ok: true,
       hardFails: 0,
       warnings: warnCount(),
+      paths: pathsSummary,
+      hostStatus,
       checks,
       ...(fixDryRun
         ? {
-            fixSuggestions: [...(legacyFiles.length ? ["# 先完成上面舊版鎖檔的遷移提示，再執行："] : []), `siltloop install --harness ${harness ?? "antigravity"}`],
+            fixSuggestions: [
+              ...(legacyFiles.length ? ["# 先完成上面舊版鎖檔的遷移提示，再執行："] : []),
+              `siltloop install --harness ${harness ?? "antigravity"}`,
+            ],
           }
         : {}),
     };
@@ -40,7 +122,15 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
   }
   if (loaded.error) {
     push("D1", "FAIL", lockPath, loaded.error);
-    return { ok: false, hardFails: 1, warnings: warnCount(), checks, ...(fixDryRun ? { fixSuggestions } : {}) };
+    return {
+      ok: false,
+      hardFails: 1,
+      warnings: warnCount(),
+      paths: pathsSummary,
+      hostStatus,
+      checks,
+      ...(fixDryRun ? { fixSuggestions } : {}),
+    };
   }
   push("D1", "PASS", lockPath, `鎖檔合法（schema v${loaded.data.schemaVersion}，${loaded.data.entries.length} 條登記）`);
 
@@ -121,6 +211,81 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
     if (Array.isArray(e.degraded) && e.degraded.length > 0) {
       push("D6", "INFO", e.id, `顯式降級：${e.degraded.join("；")}`);
     }
+
+    // D7：技能結構守衛（深度 <= maxSkillDepth、SKILL.md 為實體檔案、native_first 遮蔽警告、requiresProjectTrust 提醒）
+    if (e.kind === "skill") {
+      const adapter = adapters.get(e.harness);
+      const caps = adapter?.capabilities ?? {};
+      const maxDepth = caps.maxSkillDepth ?? 1;
+      const entryScope = e.scope ?? "user";
+
+      if (existsSync(e.targetPath)) {
+        let structureOk = true;
+
+        // 1. 深度檢查：相對於技能根目錄的層數 + 目錄內不可藏巢狀 SKILL.md
+        const expectedSkillsRoot = resolveSkillTargetDir({
+          capabilities: caps,
+          scope: entryScope,
+          homeDir: envOpts.homeDir,
+          configRoot: envOpts.configRoot,
+          projectRoot: envOpts.projectRoot,
+        });
+        if (expectedSkillsRoot) {
+          const normRoot = resolve(expectedSkillsRoot);
+          const normTarget = resolve(e.targetPath);
+          const prefix = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
+          if (normTarget.toLowerCase().startsWith(prefix.toLowerCase())) {
+            const relParts = relative(normRoot, normTarget).split(sep).filter(Boolean);
+            if (relParts.length > maxDepth) {
+              structureOk = false;
+              push("D7", "FAIL", e.id, `技能路徑深度（${relParts.length}）超過 maxSkillDepth=${maxDepth}：${e.targetPath}`);
+            }
+          }
+        }
+        const nestedSkillMds = findNestedSkillMds(e.targetPath);
+        if (nestedSkillMds.length > 0) {
+          structureOk = false;
+          push("D7", "FAIL", e.id, `技能目錄含深層巢狀 SKILL.md（超過 maxSkillDepth=${maxDepth}）：${nestedSkillMds.join(", ")}`);
+        }
+
+        // 2. SKILL.md 實體檔案檢查（允許技能目錄本身為 junction，嚴禁單檔 SKILL.md 為 symlink）
+        const skillMdPath = join(e.targetPath, "SKILL.md");
+        if (isLink(skillMdPath)) {
+          structureOk = false;
+          push("D7", "FAIL", e.id, `SKILL.md 為單檔符號連結，依規格 D-SK5 必須為實體檔案：${skillMdPath}`);
+        } else if (!existsSync(skillMdPath)) {
+          structureOk = false;
+          push("D7", "FAIL", e.id, `技能目錄缺少 SKILL.md：${skillMdPath}`);
+        } else if (!lstatSync(skillMdPath).isFile()) {
+          structureOk = false;
+          push("D7", "FAIL", e.id, `SKILL.md 非實體檔案：${skillMdPath}`);
+        }
+
+        if (structureOk) {
+          push("D7", "PASS", e.id, `技能結構合規（深度 <= ${maxDepth}，SKILL.md 為實體檔案）`);
+        }
+      }
+
+      // 3. native_first 遮蔽警告
+      if (entryScope === "project" && caps.nativeVsAgentsPrecedence === "native_first") {
+        const projectRoot = envOpts.projectRoot ?? process.cwd();
+        const nativeRel = caps.nativeProjectSkillsDir ?? `.${e.harness}/skills`;
+        const nativeSkillPath = join(projectRoot, ...nativeRel.split("/"), e.name);
+        if (!samePath(nativeSkillPath, e.targetPath) && (existsSync(nativeSkillPath) || isLink(nativeSkillPath))) {
+          push(
+            "D7",
+            "WARN",
+            e.id,
+            `原生目錄存在同名技能（${nativeSkillPath}），依 native_first 優先級將遮蔽共享技能：${e.targetPath}`,
+          );
+        }
+      }
+
+      // 4. requiresProjectTrust 提醒
+      if (entryScope === "project" && caps.requiresProjectTrust === true) {
+        push("D7", "WARN", e.id, `宿主 ${e.harness} 需要先信任此專案才會載入專案級技能（requiresProjectTrust=true）`);
+      }
+    }
   }
 
   // D5：宿主契約檢查
@@ -139,6 +304,8 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
     ok: hardFails === 0,
     hardFails,
     warnings,
+    paths: pathsSummary,
+    hostStatus,
     checks,
     ...(fixDryRun ? { fixSuggestions: [...new Set(fixSuggestions)] } : {}),
   };
