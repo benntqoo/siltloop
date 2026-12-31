@@ -11,7 +11,7 @@
   - 真實 CLI：OpenCode 1.15.5 `debug skill --pure`、Codex 0.137.0 `debug prompt-input` 對沙箱專案實跑。
   - 變異 8 個（單獨克隆，每次做完即還原，還原後克隆乾淨）。
   - 輔助：Standards、Spec 兩軸子代理平行審查（互不可見），兩軸每一條意見都經主審重現或讀碼核對後才採計，處置見 §5.3。
-- **操作紅線**：除本報告外，未修改任何已追蹤檔案；未 push；對遠端只做唯讀查詢（`git ls-remote` 與 GitHub API）；**未對真實家目錄執行 `install`／`update`／`uninstall`**，對真實家目錄只跑唯讀的 `list` 與 `doctor`。OpenCode 與 Codex 的 `debug` 子命令各對沙箱專案跑過（OpenCode 用隔離設定目錄；Codex 隔離與真實 `CODEX_HOME` 各一次）—— 這兩個指令不改設定，但會照常寫它們自己的日誌。探針、變異與下載都放在倉外暫存目錄，收尾已刪除（先經 CLI 卸載、確認 0 個連結後才刪）；用過的 WSL 發行版已終止，回到開工前的 Stopped。任務檔明示「commit 不 push」，與審查技能紅線「never commit」相衝突，依技能「較新的 Owner 決定優先」條款照任務檔執行。審查時領先遠端 1 筆（`34dcf96`），提交本報告後 2 筆。
+- **操作紅線**：除本報告與 `.zcode/skills/prepush-ci-analogue/SKILL.md`（本輪回讀後的修訂：基線換到 M2、補記本輪的 pitfalls，獨立提交）外，未修改任何已追蹤檔案；未 push；對遠端只做唯讀查詢（`git ls-remote` 與 GitHub API）；**未對真實家目錄執行 `install`／`update`／`uninstall`**，對真實家目錄只跑唯讀的 `list` 與 `doctor`。OpenCode 與 Codex 的 `debug` 子命令各對沙箱專案跑過（OpenCode 用隔離設定目錄；Codex 隔離與真實 `CODEX_HOME` 各一次）—— 這兩個指令不改設定，但會照常寫它們自己的日誌。探針、變異與下載都放在倉外暫存目錄，收尾已刪除（先經 CLI 卸載、確認 0 個連結後才刪）；用過的 WSL 發行版已終止，回到開工前的 Stopped。任務檔明示「commit 不 push」，與審查技能紅線「never commit」相衝突，依技能「較新的 Owner 決定優先」條款照任務檔執行。審查時領先遠端 1 筆（`34dcf96`），提交本報告後 2 筆，skill 修訂提交後 3 筆（本行修訂再 1 筆）。
 - **結論**：**退回**。阻擋 2、應修 3、建議 6、觀察 6。三格 CI 與三項數字和實作者報告逐項相同，共享技能層在真實 CLI 上找得到；退回的原因是 M2 的頭號閘門（Antigravity 新會話四項生效）沒有任何證據、產物又與 Antigravity 一方文件有三處對不上，而且 PreToolUse 守衛對文件所教的規則格式在 Antigravity 下靜默失效。
 - **本報告狀態**：已提交留存（未 push）。已按守衛的禁用詞清單（掃描器帶正向對照）、整詞人名與磁碟機絕對路徑自掃，0 命中。
 
