@@ -2,7 +2,7 @@
 // 蒸馏门槛预警 / 截断告警 / audit 断径过滤 / supersedes & confidence /
 // 注入相关性排序（具鉴别力）与回退 / search / archive 多行软删原子性与 replaced_by /
 // writeMemoryAtomic / view 单档 HTML 与 XSS 转义 / R1 出货页面脚本在 Bash 与 PowerShell 真跑防注入 /
-// R2 findGitBash 多来源探测 + t.skip + pluginFile + healthcheck --ci 含 M 面接线守卫
+// R2 findGitBash 多来源探测 + t.skip + pluginFile + auditMemory 独立运行守卫
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -527,6 +527,7 @@ test("search、parseArgs 全子命令接线（含 --match-file / --stdin-json）
 test("D3 auditMemory 独立运行无截断", () => {
   withRepo({ ".agents/memory/MEMORY.md": "<!-- memory-loop -->\n- 正常条目（2026-12-30）\n" }, (_root, ctx) => {
     const res = auditMemory(ctx);
+    assert.equal(res.ok, true);
     assert.equal(res.memory.truncated, false);
     assert.deepEqual(res.brokenPaths, []);
   });

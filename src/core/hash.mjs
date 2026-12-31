@@ -1,4 +1,4 @@
-// installer/core/hash.mjs — 確定性目錄樹與記憶體檔案集 SHA-256。
+// src/core/hash.mjs — 確定性目錄樹與記憶體檔案集 SHA-256。
 // 忽略 .git / .mimosa / __pycache__，統一以碼點序排序，文本檔 CRLF 正規化為 LF 以跨平台一致。
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";

@@ -1,4 +1,4 @@
-// installer/core/fs-ops.mjs — 原子寫入、寫前備份與大小校驗、安全 junction/symlink、含包含性校驗的 owned-only 清理。
+// src/core/fs-ops.mjs — 原子寫入、寫前備份與大小校驗、安全 junction/symlink、含包含性校驗的 owned-only 清理。
 import {
   copyFileSync,
   existsSync,

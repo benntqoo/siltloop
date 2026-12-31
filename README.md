@@ -2,7 +2,12 @@
 
 Cross-IDE agent memory, skill sedimentation, and guardrail installer.
 
-Zero runtime dependencies (pure Node.js >= 22 ESM). Migrated from `zcode-plugin` into a harness-agnostic open-source CLI.
+Zero runtime dependencies (pure Node.js >= 22 ESM). Migrated from `zcode-plugin@d587a18` into a harness-agnostic open-source CLI.
+
+## Prerequisites
+
+- **Node.js >= 22**
+- Target host IDE/CLI installed and initialized on the machine (e.g., for Antigravity user-scope installs, `~/.gemini/config/` should exist; check `siltloop list` for `installed=true` before installing).
 
 ## Quick Start
 
@@ -20,6 +25,14 @@ siltloop install --harness antigravity
 # Diagnose lockfile, source/install drift, links, and host contracts
 siltloop doctor --harness antigravity
 ```
+
+## Migrating from Legacy `zcode-plugin` Harness
+
+If you previously installed components using `zcode-plugin`'s `scripts/harness.mjs` (which wrote `~/.agents/.zcode-harness-lock.json` or `<repo>/.agents/.harness-lock.json`), `siltloop doctor` will detect the legacy lockfile and warn you. To migrate cleanly without duplicate skill links:
+
+1. Uninstall old entries using the legacy harness (`node <zcode-plugin>/scripts/harness.mjs uninstall --harness antigravity`), or manually remove the legacy lockfile and any renamed skill link under `~/.gemini/config/skills/`.
+2. Run `siltloop install --harness antigravity`.
+3. Verify with `siltloop doctor --harness antigravity`.
 
 ## Components
 
@@ -41,4 +54,4 @@ npm run check:links
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party MIT attributions.

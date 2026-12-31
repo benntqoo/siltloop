@@ -42,3 +42,5 @@ injectAgentsMd: true
 按文件或 hunk 分组。每条给出：位置（文件与行）、引用的代码片段、依据，并标明是「硬违规」（违反成文规范）还是「判断题」（坏味道）。
 写之前回头核对每一条的文件和行号，位置引错比不报更糟。
 总长 400 字以内。没有发现就只写「Standards：无发现」。
+
+<!-- 坏味道基线与约束改编自 mattpocock/skills (MIT, Copyright (c) 2026 Matt Pocock)，完整声明见仓库根目录 THIRD-PARTY-NOTICES.md。 -->

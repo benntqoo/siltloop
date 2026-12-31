@@ -28,3 +28,5 @@ injectAgentsMd: true
 ## 怎么报
 三个问题各一组。每条：规格原句、diff 里对应的位置（文件与行）、一句话说明。
 写之前回头核对每一条引用。总长 400 字以内。三个问题都没有发现就写「Spec：与规格一致」。
+
+<!-- 评审三问与输出约束改编自 mattpocock/skills (MIT, Copyright (c) 2026 Matt Pocock)，完整声明见仓库根目录 THIRD-PARTY-NOTICES.md。 -->

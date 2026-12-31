@@ -9,8 +9,7 @@
 ## 它装了什么
 
 ```
-<仓库根>/                          ZCode「添加市场」时指向这里
-├── marketplace.json               市场清单
+<仓库根>/
 └── plugins/
     └── skill-forge/               插件本体
         ├── .zcode-plugin/plugin.json   插件清单
@@ -30,7 +29,7 @@
 
 > 钩子脚本一律用 `.mjs`。插件目录里没有 `package.json`，`.js` 能不能被当成 ESM 取决于 Node 22.7 起的模块语法探测 ——
 > 这两个钩子原本是 `.js`，在更低的 Node 上以 exit 1 失败、静默失效；2026-11-30 改成 `.mjs`，不再依赖 Node 版本
-> （仓库 `tests/esm-suffix.test.mjs` 守着）。新写钩子见 [CONTRIBUTING](../../CONTRIBUTING.md)。
+> （仓库 `tests/esm-suffix.test.mjs` 守着）。
 
 ## 三条铁律
 
@@ -62,32 +61,18 @@
 
 ---
 
-## 安装（4 步，然后让钩子生效）
+## 安装
 
-### 1. 确认文件就位
+使用 `siltloop` CLI 安装与更新（详见根 [README](../../README.md)）：
 
 ```bash
-ls -R <仓库根>
+# 本地链接或使用 npx siltloop
+siltloop list
+siltloop install --harness <target> --only skill-forge
+siltloop doctor --harness <target>
 ```
 
-根目录应有 `marketplace.json`；`plugins/skill-forge/` 下应有 `.zcode-plugin/plugin.json`、`commands/`、`hooks/`、`scripts/`。
-
-### 2. 添加本地市场
-
-ZCode → **Settings → Plugins** → 右上角 **Create → Add marketplace** → 选 **本地目录**，指向克隆下来的仓库根。
-
-（也可以直接把文件夹拖进去。）
-
-添加后，市场列表里会出现本市场，里面有 `skill-forge` 等插件（本仓的全部插件，见根 [README](../../README.md)）。
-
-### 3. 安装并启用
-
-在市场里点该插件的 **Install**。新建插件默认启用。
-
-装完后 **Settings → Plugins → Installed** 里能看到它，点进去应显示：
-
-- Commands: 2
-- Hooks: 2
+安装完成后开新会话使钩子生效。
 
 ### 4. 追加 AGENTS.md 规则
 
@@ -166,10 +151,10 @@ cat "${ZCODE_PLUGIN_DATA:-$TEMP/skill-forge}/nudge-state.json"
 | Stop 钩子不做静默沉淀 | `decision:block` 会让模型多跑一轮，用户要等、token 要烧。所以每 session 最多推 1 次 |
 | 命令也是一种沉淀落点 | `/skill-forge` 先定形态：模型要自己够得到、或别的 skill 要调它的做成 skill；只会在人明确下令时才跑的多步流程做成 `.zcode/commands/<名>.md`（零预算）。Stop 钩子的抑制正则同样认命令路径，否则写完命令会被再推一轮 |
 | 清单用量是估算 | `/skill-audit` 报的用量按宿主的记账公式算（名字 + 描述截到 250 字符 + 路径）。用户级、项目级、市场安装的插件算得准；应用自带的内置插件在磁盘上没有启用名单，按上限计，并拿宿主启动日志里的 `skillRootCount` 自检。宿主不记录实际清单的长度 |
-| 两个入口都有顶层兜底 | 库函数意外抛错也退化为放行（空输出 + exit 0），不会以 exit 1 丢掉当次注入或提醒；兜底这一笔在遥测里记成 `fail_open` 并带错误摘要，`node scripts/healthcheck.mjs` 的 E 面会单独列出；`tests/hook-fail-open.test.mjs` 逐个守着。节流状态只落在宿主给的 `ZCODE_PLUGIN_DATA`（必须是绝对路径、不含 `..`）里，拿不到或不合规就退回临时目录下的 `skill-forge/` |
+| 两个入口都有顶层兜底 | 库函数意外抛错也退化为放行（空输出 + exit 0），不会以 exit 1 丢掉当次注入或提醒；兜底这一笔在遥测里记成 `fail_open` 并带错误摘要；`tests/hook-fail-open.test.mjs` 逐个守着。节流状态只落在宿主给的 `ZCODE_PLUGIN_DATA`（必须是绝对路径、不含 `..`）里，拿不到或不合规就退回临时目录下的 `skill-forge/` |
 | 插件 hooks 在设置页只读 | 不能单独开关某一条，只能整体启用/停用插件 |
 | 项目级 hooks 默认待信任 | `<workspace>/.zcode/config.json` 里的 hooks 不会直接执行：走 `admission → evaluateDispatch()`，`trustState` 默认 `pending_trust`，需逐仓库显式信任；声明摘要一变即 `stale_digest`。**不是被策略禁止**，只是门槛高 —— 这正是本插件用用户级 hooks 代替工作区钩子的原因 |
-| 改插件后需 bump version | `marketplace.json` 里的 `version` 不升，ZCode 不认为有更新（已实测）。版本号四处一起动，见 [CONTRIBUTING](../../CONTRIBUTING.md) |
+| 改插件后需同步更新 | 改动插件后执行 `siltloop update --harness <target>` 以同步渲染产物与锁档哈希 |
 | 用户级遮蔽项目级 | ZCode 既定行为，非本插件可控：同名 skill 时 `~/.zcode/skills/` 那份胜出 |
 | 工作区在 home 下不推 | 项目级落点会与用户级目录重合，`resolveSkillTarget()` 判定后直接放行 |
 | 落点无标记时回退 cwd | `findProjectRoot()` 从 cwd 向上找**最近的** `.git` / `.zcode` / `.agents`（三者同等，先撞上谁算谁），都没有就用 cwd 本身。这是「就近优先」而非「`.git` 绝对优先」—— 与 ZCode 自己「越深的 `.zcode/skills` 优先级越高」的发现顺序保持一致。三个自研插件的标记表必须一致，由仓库根的 `tests/project-roots.test.mjs` 守住 |

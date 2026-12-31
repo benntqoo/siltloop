@@ -12,6 +12,13 @@ export function defaultLockPath({ scope = "user", homeDir = homedir(), projectRo
     : join(homeDir, ".agents", ".siltloop-lock.json");
 }
 
+/** 舊版 zcode-plugin harness 鎖檔路徑（供遷移偵測與提示）。 */
+export function legacyLockPath({ scope = "user", homeDir = homedir(), projectRoot = process.cwd() } = {}) {
+  return scope === "project"
+    ? join(projectRoot, ".agents", ".harness-lock.json")
+    : join(homeDir, ".agents", ".zcode-harness-lock.json");
+}
+
 export function emptyLock(sourceRepo = "") {
   return {
     schemaVersion: LOCK_SCHEMA_VERSION,

@@ -5,8 +5,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   BUDGET_DEFAULTS,
   buildEntrypointBlocks,
@@ -58,11 +59,11 @@ const LEDGER = [
 
 const BUDGET = JSON.stringify({ ledger: { path: "handoff.md", from: "^## 待办账本", to: "^## 一、" } });
 
-// Python 真源闸（本机装了 doc-protocol 才跑；CI 上没有则 skip，靠上面 JS 断言兜底）
+// S1：預設直接指向隨包 Python 真源閘（skills/doc-protocol/assets/check-doc-budget.py），
+// 確保 CI 雙平台全跑 7 條跨側測試，不再靜默跳過；可用 DOC_BUDGET_PY 環境變數覆蓋。
 const PY_SCRIPT =
-  existsSync(join(homedir(), ".agents", "skills", "doc-protocol", "assets", "check-doc-budget.py"))
-    ? join(homedir(), ".agents", "skills", "doc-protocol", "assets", "check-doc-budget.py")
-    : join(homedir(), ".zcode", "skills", "doc-protocol", "assets", "check-doc-budget.py");
+  process.env.DOC_BUDGET_PY ||
+  fileURLToPath(new URL("../skills/doc-protocol/assets/check-doc-budget.py", import.meta.url));
 const PY = ["python", "python3"].find((cmd) => !spawnSync(cmd, ["--version"], { encoding: "utf-8" }).error);
 
 test("M1 回归：死行判定与 Python 同语义（2 死 2 活，三场景各就各位）", () => {

@@ -1,4 +1,4 @@
-// installer/shims/antigravity-hook.mjs — Antigravity camelCase protojson ↔ ZCode hook 薄轉譯器。
+// src/shims/antigravity-hook.mjs — Antigravity camelCase protojson ↔ ZCode hook 薄轉譯器。
 //
 // R9：失敗路徑維持 stdout {} + exit 0（fail-open），但向 stderr 輸出單行失敗摘要
 // （若設 HARNESS_SHIM_DEBUG=1 亦附加 JSONL 至 <pluginRoot>/.shim-debug.log），避免失敗與真放行不可區分。

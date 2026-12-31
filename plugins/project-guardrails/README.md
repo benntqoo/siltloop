@@ -269,14 +269,13 @@ NODE=/path/to/node PY=/path/to/python bash plugins/project-guardrails/test/entry
 ```
 
 A 组直调各钩子入口（含 **A14 阈值合流**：hook 与 Python 脚本对同一仓库输出的共同子集必须相等），
-B 组是反向变异（把实现改坏，断言必须变红）。这套测试也接进了 CI 与 `scripts/healthcheck.mjs` 的回归面。
+B 组是反向变异（把实现改坏，断言必须变红）。这套测试已接入 CI。
 
 ## 遥测
 
 每次钩子输出或放行，都往 `~/.zcode/hooks/plugin-telemetry.jsonl` 追加一行（时间、插件名、事件、结果、耗时；
 512KB / 2000 行自动轮转，本机文件、无任何上报，`PLUGIN_TELEMETRY=off` 关闭）。
-单人插件没有外部报障渠道，这是唯一能看出「钩子还在不在跑」的传感器；
-仓库根的 `node scripts/healthcheck.mjs` 会汇总它。
+这是观察「钩子还在不在跑」的本地只读传感器。
 
 结果一栏除了 `pass` / `context` / `deny` / `ask` / `block`，还有 **`fail_open`**（2026-11-30 起）：入口的顶层兜底
 放行了 —— 钩子内部出了意外错误，当次的输出或判定已经丢了。这种行多一个 `error` 字段（错误摘要：名字、消息、
@@ -291,8 +290,7 @@ B 组是反向变异（把实现改坏，断言必须变红）。这套测试也
 - **默认忽略大小写。** 路径与命令的大小写不该决定规则是否命中。
 - **`PreToolUse` 的 `matcher` 故意省略**（= 匹配所有工具），因为规则可以针对任意工具。
   代价是每次工具调用都会启动一次进程 —— 所以脚本的第一件事就是
-  「没有规则文件就立刻退出」，把开销压到 node 启动本身（实测中位数约 100 ms，2026-11-30；分布与复核命令见仓库
-  [`CONTRIBUTING.md`](../../CONTRIBUTING.md)「async: true 的真实语义」一节）。
+  「没有规则文件就立刻退出」，把开销压到 node 启动本身（实测中位数约 100 ms）。
   嫌慢可以在 `hooks.json` 里把 matcher 收窄成 `"Bash|Write|Edit"`。
 - **`deny` 不是默认推荐。** 大多数情况 `ask` 更合适 —— 把判断权留给当下的人，
   而不是写死在配置里。一条误伤正常流程的 `deny` 会让人直接关掉整个插件。

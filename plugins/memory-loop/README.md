@@ -50,9 +50,12 @@
 
 ## 安装
 
-仓库根本身是市场源（见根 [README](../../README.md)）：**Settings → Plugins → Add marketplace**
-指向本仓库目录 → 对 `memory-loop` 点 **Install** → **开新会话，或回到原会话再发一条消息**（hook 配置在会话启动或恢复时加载，
-运行中的回合不热加载；更新后同样，2026-11-30 实测）。
+使用 `siltloop` CLI 安装并开新会话生效（详见根 [README](../../README.md)）：
+
+```bash
+siltloop install --harness antigravity --only memory-loop
+siltloop doctor --harness antigravity
+```
 
 想让 agent 每个会话都记得「收尾时写事实」，在各仓库的 `AGENTS.md` 加一行（开场钩子也会提示一次）：
 
@@ -102,7 +105,7 @@ node <plugin>/hooks/lib/project.mjs view [--out path] [--max-chars N] [--thresho
 
 读记忆或收件箱时出错（如收件箱目录在读的当口被 `/memory-loop` 清掉），整个钩子退化为放行（空输出 + exit 0），
 不影响会话（`tests/hook-fail-open.test.mjs` 守着）。兜底这一笔在遥测里记成 `fail_open` 并带错误摘要，
-`node scripts/healthcheck.mjs` 的 E 面会单独列出 —— 它是这种「当次注入已丢」唯一留得下的痕迹。
+可在本地遥测日志中查到「当次注入已丢」的唯一痕迹。
 
 ## 配置
 

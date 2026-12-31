@@ -37,7 +37,14 @@ function walk(path, out = []) {
   return out;
 }
 
-const defaults = [...readdirSync(ROOT).filter((f) => f.toLowerCase().endsWith(".md")).map((f) => join(ROOT, f)), join(ROOT, ".agents"), join(ROOT, "docs"), join(ROOT, "subagents")];
+const defaults = [
+  ...readdirSync(ROOT).filter((f) => f.toLowerCase().endsWith(".md")).map((f) => join(ROOT, f)),
+  join(ROOT, ".agents"),
+  join(ROOT, "docs"),
+  join(ROOT, "subagents"),
+  join(ROOT, "plugins"),
+  join(ROOT, "skills"),
+];
 const files = (targets.length ? targets : defaults).flatMap((t) => walk(resolve(ROOT, t))).filter((f) => f.toLowerCase().endsWith(".md"));
 
 let checked = 0;

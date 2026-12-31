@@ -1,4 +1,4 @@
-// installer/adapters/index.mjs — Adapter 註冊表（Phase 1：antigravity 先行）。
+// src/adapters/index.mjs — Adapter 註冊表（antigravity 先行）。
 import { antigravityAdapter } from "./antigravity.mjs";
 
 export const ADAPTERS = new Map([[antigravityAdapter.id, antigravityAdapter]]);

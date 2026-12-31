@@ -51,14 +51,11 @@ Each finding gets an ID, file:line evidence, the affected scenario, and a fix di
 
 ## Owner decisions — do not re-flag
 
-These are explicit owner decisions. List at most as 觀察 once; never as blocking/should-fix, never recommend reversing:
+Explicit owner decisions documented in the repository's own `AGENTS.md`, task dispatch files, or ADRs should be listed at most as 觀察 once — never as blocking/should-fix, and never recommend reversing:
 
-- Release keystore and signing config are committed to the private repository on purpose (keys follow the project across machines).
-- `tasks/` dispatch files and reports and `docs/review/` review reports are committed for the record; device serials and local paths inside them are acceptable.
-- Tasks run in queue order without jumping; push/submit/release is done by the owner or authorized per instance.
-- Project-specific naming and package conventions documented in the repository's own `AGENTS.md` or ADR are respected and not flagged retroactively.
+- Repository-specific conventions (signing/keystore policy, dispatch/review report archival policy, task queue order, release/push authorization, and package naming) are governed by the project's own `AGENTS.md` or ADRs.
 
-If a task or project document records a newer owner decision that conflicts with this skill, the newer decision wins; note it in the report.
+If a task or project document records a newer owner decision that conflicts with an earlier one, the newer decision wins; note it in the report.
 
 ## Adversarial pass (merged from prior review skills)
 

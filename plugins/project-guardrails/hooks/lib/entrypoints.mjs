@@ -196,7 +196,7 @@ export function loadBudgetConfig(root, rel = "doc-budget.json") {
  *
  * 为什么合并（2026-11-30）：此前是整列表替换。仓库只写 `[{ "id": "handoff", "path": "docs/HANDOFF.md" }]`
  * 挪一下交接文档的位置，maxLines / maxBytes / required 就全丢了 —— 体量检查与「缺席 = 红」被静默关掉，
- * 闸 exit 0 而什么都没检（HANDOFF 第 29 段那类假绿的另一个入口）。
+ * 闸 exit 0 而什么都没检（典型的静默假绿入口）。
  * 与 python 闸的 `_merge_documents` 同语义（tests/entrypoints.test.mjs 与 bash 套件 A23 对账）。
  */
 export function mergeDocuments(list, defaults) {

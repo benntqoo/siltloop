@@ -1,4 +1,4 @@
-// T1：installer/core 單元測試（R1 碼點排序 / R3 包含性與兄弟前綴 / R8 鍵路徑白名單與回滾 / R10 反向用例）。
+// T1：src/core 單元測試（R1 碼點排序 / R3 包含性與兄弟前綴 / R8 鍵路徑白名單與回滾 / R10 反向用例 / G6 預設鎖檔名）。
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +16,7 @@ import {
   resolveLinkTarget,
 } from "../src/core/fs-ops.mjs";
 import { hashDirectory, hashFileMap } from "../src/core/hash.mjs";
-import { readLockfile, removeEntry, upsertEntry, writeLockfile } from "../src/core/lockfile.mjs";
+import { defaultLockPath, legacyLockPath, readLockfile, removeEntry, upsertEntry, writeLockfile } from "../src/core/lockfile.mjs";
 
 const MADE = [];
 const LINKS = [];
@@ -209,4 +209,19 @@ test("fs-ops（R3+R10）：atomicWriteFile、backupFile、owned-only 與包含�
   assert.equal(removeLinkOnly(linkPath), true);
   assert.equal(isLink(linkPath), false);
   assert.equal(existsSync(join(src, "SKILL.md")), true);
+});
+
+test("G6 defaultLockPath 與 legacyLockPath：user 與 project scope 皆使用 .siltloop-lock.json", () => {
+  const userLock = defaultLockPath({ scope: "user", homeDir: "/fake/home", projectRoot: "/fake/proj" });
+  const projLock = defaultLockPath({ scope: "project", homeDir: "/fake/home", projectRoot: "/fake/proj" });
+  assert.equal(userLock, join("/fake/home", ".agents", ".siltloop-lock.json"));
+  assert.equal(projLock, join("/fake/proj", ".agents", ".siltloop-lock.json"));
+  assert.equal(
+    legacyLockPath({ scope: "user", homeDir: "/fake/home", projectRoot: "/fake/proj" }),
+    join("/fake/home", ".agents", ".zcode-harness-lock.json"),
+  );
+  assert.equal(
+    legacyLockPath({ scope: "project", homeDir: "/fake/home", projectRoot: "/fake/proj" }),
+    join("/fake/proj", ".agents", ".harness-lock.json"),
+  );
 });

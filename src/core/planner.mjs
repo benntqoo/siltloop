@@ -1,4 +1,4 @@
-// installer/core/planner.mjs — 交易式預檢（R2）＋暫存原子切換（R4）＋裝態漂移修復（R5）＋owned-only 卸載。
+// src/core/planner.mjs — 交易式預檢（R2）＋暫存原子切換（R4）＋裝態漂移修復（R5）＋owned-only 卸載。
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import {
@@ -126,7 +126,14 @@ export function executeActions(actions, { lockPath, sourceRepo, dryRun = false, 
 
     const targetExists = existsSync(act.targetPath) || isLink(act.targetPath);
     if (targetExists && !prev && !force) {
-      throw new ConflictError(`目標位置已存在且未登記於鎖檔（請確認或加 --force）：${act.targetPath}`);
+      const lockDir = dirname(lockPath);
+      const hasLegacy = [".zcode-harness-lock.json", ".harness-lock.json"].some(
+        (n) => join(lockDir, n) !== lockPath && existsSync(join(lockDir, n)),
+      );
+      const legacyHint = hasLegacy
+        ? "；偵測到舊版 harness 鎖檔，建議先以舊腳本 uninstall 並清理改名前的舊技能連結後再執行 siltloop install"
+        : "";
+      throw new ConflictError(`目標位置已存在且未登記於鎖檔（請確認或加 --force${legacyHint}）：${act.targetPath}`);
     }
     if (act.mode === "junction" && !existsSync(act.linkTarget)) {
       throw new Error(`連結目標源目錄不存在：${act.linkTarget}`);

@@ -1,4 +1,4 @@
-// installer/core/config-merge.mjs — 宿主 JSON 設定安全合併四道閘（R8 鍵路徑級白名單）：
+// src/core/config-merge.mjs — 宿主 JSON 設定安全合併四道閘（R8 鍵路徑級白名單）：
 //   1. 寫前強制備份並驗證大小（<file>.bak-YYYYMMDD-HHMMSS）；
 //   2. 白名單鍵路徑合併（支援點分路徑如 "hooks.memory-loop-session"、"plugins.memory-loop.enabled"，
 //      移除白名單鍵路徑後所有其餘鍵與兄弟條目必須與備份 deepStrictEqual）；

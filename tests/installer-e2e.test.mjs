@@ -265,3 +265,49 @@ test("R1 copy 模式＋R6 CLI 錯誤碼＋R7 project scope doctor D2", () => {
   assert.match(skillText, /\.agents/);
   assert.doesNotMatch(skillText, /\.gemini/);
 });
+
+test("S4 舊鎖檔偵測遷移提示 ＋ G6 跨 cwd 呼叫 bin/siltloop.mjs", () => {
+  const scratch = tmp("inst-e2e-s4g6-");
+  const fakeHome = join(scratch, "home");
+  const fakeConfig = join(fakeHome, ".gemini", "config");
+  const agentsDir = join(fakeHome, ".agents");
+  const newLock = join(agentsDir, ".siltloop-lock.json");
+  const oldLock = join(agentsDir, ".zcode-harness-lock.json");
+  mkdirSync(join(fakeConfig, "plugins", "memory-loop"), { recursive: true });
+  mkdirSync(agentsDir, { recursive: true });
+  writeFileSync(oldLock, JSON.stringify({ schemaVersion: 1, entries: [] }), "utf-8");
+
+  const isolatedEnv = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, PLUGIN_TELEMETRY: "off" };
+  // 跨 cwd 執行 bin/siltloop.mjs list（cwd 設為與倉庫無關的 scratch）
+  const rList = spawnSync(process.execPath, [HARNESS_CLI, "list", "--home", fakeHome, "--config-root", fakeConfig, "--json"], {
+    cwd: scratch,
+    env: isolatedEnv,
+    encoding: "utf-8",
+  });
+  assert.equal(rList.status, 0, rList.stderr);
+  const listJson = JSON.parse(rList.stdout);
+  assert.equal(listJson.harnesses[0].id, "antigravity");
+  assert.equal(listJson.harnesses[0].installed, true);
+
+  // S4：doctor 偵測到舊鎖檔時必輸出遷移 WARN（不靜默空轉）
+  const rDoc = spawnSync(
+    process.execPath,
+    [HARNESS_CLI, "doctor", "--harness", "antigravity", "--home", fakeHome, "--config-root", fakeConfig, "--lock", newLock, "--json"],
+    { cwd: scratch, env: isolatedEnv, encoding: "utf-8" },
+  );
+  assert.equal(rDoc.status, 0, rDoc.stderr);
+  const docJson = JSON.parse(rDoc.stdout);
+  assert.ok(
+    docJson.checks.some((c) => c.code === "D1" && c.severity === "WARN" && c.message.includes("舊版 harness 鎖檔")),
+    JSON.stringify(docJson.checks),
+  );
+
+  // S4：install 撞到既有無鎖檔目錄且有舊鎖檔時，exit 3 訊息含遷移指引
+  const rConf = spawnSync(
+    process.execPath,
+    [HARNESS_CLI, "install", "--harness", "antigravity", "--only", "memory-loop", "--home", fakeHome, "--config-root", fakeConfig, "--lock", newLock, "--json"],
+    { cwd: scratch, env: isolatedEnv, encoding: "utf-8" },
+  );
+  assert.equal(rConf.status, 3);
+  assert.match(JSON.parse(rConf.stdout).error, /舊版 harness 鎖檔/);
+});

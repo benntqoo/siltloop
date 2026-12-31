@@ -41,7 +41,7 @@ cp subagents/<名字>.md <仓库>/.zcode/agents/          # 项目级：只在�
 定义里的 `description` 已写成触发式，这是第一半；第二半是 [`AGENTS.md`](AGENTS.md)：
 把正文里从 `# 子 agent 派发` 起的整段复制进你的 `~/.zcode/AGENTS.md`（用户级，所有项目生效）
 或某个仓库根的 `AGENTS.md`（只该项目生效）。改动先落这个母本文件，再同步到各机器 —— 别两处各改各的。
-片段里提到的 `cross-review`、`research` 两个 skill 可从本仓库或外部安装；没装它们片段也能用，
+片段里提到的 `cross-review` 来自本仓库 `skills/`，`research` 可按需从外部技能库安装；没装它们片段也能用，
 触发词的后半句（「审这段 diff」「查官方说法」）独立成立。
 
 ## 当前收录
@@ -100,8 +100,7 @@ injectAgentsMd: true                 ← 仓库的 AGENTS.md 进它的上下文
 
 - **`description` 写「什么时候派它」，触发条件放开头。** 主 agent 选谁，看的就是清单行 `- <name>: <description> (Tools: …)`
   里的这一句，它的系统提示词此时还读不到；写成「我是谁、我怎么工作」的，只有被点名时才轮得到。同理，要它出场的 skill、
-  命令、指令文件规则都写出 `name` —— 调用时不填 `subagent_type`，宿主一律派 `general-purpose`。宿主怎么选人、
-  怎么查派发记录，见项目技能 `zcode-host-internals` 三节。
+  命令、指令文件规则都写出 `name` —— 调用时不填 `subagent_type`，宿主一律派 `general-purpose`。
 - **工具表显式写出。** 工具白名单生效，没列的就没有，`Skill` 也在其列。不写 `tools` 等于继承全部：你装的所有 MCP 工具的
   定义都会进这个子 agent 的上下文，每次派发都先为此付钱（实测同一个三行问题，继承全部的用了约 5.6 万 token，受限的约 6 千）。
 - **`Skill` 只能用文件给。** 设置页的勾选清单固定九项（`Read`、`Grep`、`Glob`、`Bash`、`Edit`、`Write`、`WebFetch`、`WebSearch`、
@@ -151,7 +150,7 @@ Settings → 子智能体（Subagents）。表单只有七项，与文件里前�
 
 ## 分发源与安装态
 
-`subagents/<名字>.md` 是分发源，`~/.zcode/agents/<名字>.md` 是安装态。仓库根的 `node scripts/healthcheck.mjs` 的 F 面逐个比对：
+`subagents/<名字>.md` 是分发源，`~/.zcode/agents/<名字>.md` 是安装态。可用 `src/core/agent-def.mjs` 的 `compareAgentDefinition` 比对漂移（后续将在 Phase 2 ZCode adapter 接入 `siltloop doctor`）：
 
 - 模型与推理档位两行不比（本机设置）；前言结束线后的空行、换行符、文件末尾的空白不比。
 - 工具表、颜色、系统提示词差一个字就报红，并指出在第几行。

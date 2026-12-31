@@ -1,6 +1,6 @@
 // src/core/doctor.mjs — 跨 harness 診斷（D1–D6，支援 user/project scope 與 ownedFiles 包含性檢查）。唯讀。
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { isLink, resolveInsideBase, resolveLinkTarget } from "./fs-ops.mjs";
 import { hashDirectory } from "./hash.mjs";
 import { readLockfile } from "./lockfile.mjs";
@@ -13,17 +13,41 @@ export function runDoctor({ adapters, lockPath, repoRoot, harness = null, envOpt
   const fixSuggestions = [];
   const push = (code, severity, subject, message) => checks.push({ code, severity, subject, message });
 
+  // 偵測同目錄下的舊版鎖檔（.zcode-harness-lock.json / .harness-lock.json），避免舊→新交接靜默空轉
+  const lockDir = dirname(lockPath);
+  const legacyFiles = [".zcode-harness-lock.json", ".harness-lock.json"]
+    .map((n) => join(lockDir, n))
+    .filter((p) => p !== lockPath && existsSync(p));
+
   // D1：鎖檔完整性
   const loaded = readLockfile(lockPath, repoRoot);
   if (!loaded.exists) {
     push("D1", "WARN", lockPath, "尚未建立鎖檔（尚未執行過 install）");
+    for (const lp of legacyFiles) {
+      push(
+        "D1",
+        "WARN",
+        lp,
+        "偵測到舊版 harness 鎖檔：請先以舊腳本 uninstall（並移除改名前的舊技能連結）後，再執行 siltloop install，避免重複連結與衝突",
+      );
+    }
     return {
       ok: true,
       hardFails: 0,
-      warnings: 1,
+      warnings: 1 + legacyFiles.length,
       checks,
-      ...(fixDryRun ? { fixSuggestions: [`siltloop install --harness ${harness ?? "antigravity"}`] } : {}),
+      ...(fixDryRun
+        ? {
+            fixSuggestions: [
+              ...(legacyFiles.length ? ["# 先清理舊版鎖檔與改名前的舊技能連結，再執行："] : []),
+              `siltloop install --harness ${harness ?? "antigravity"}`,
+            ],
+          }
+        : {}),
     };
+  }
+  for (const lp of legacyFiles) {
+    push("D1", "WARN", lp, "偵測到殘留的舊版 harness 鎖檔，確認遷移完成後可移除");
   }
   if (loaded.error) {
     push("D1", "FAIL", lockPath, loaded.error);
