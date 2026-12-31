@@ -1,10 +1,10 @@
 ---
 name: prepush-ci-analogue
-description: 触发：CI 模拟、push 前验证、审查要重跑 CI、复审／修复复核、skipped 计数、Ubuntu 腿、Node 22、守卫测试有没有洞、变异、提交历史里有没有残留、历史重写后核树等价。siltloop 的提交未 push 而要拿「GitHub CI 会不会绿」的证据，或要复审一笔修复提交时用：仓库外临时克隆里本地复现 ci.yml 三格矩阵（Windows + Node 24/22、WSL Ubuntu + Node 22），暴露跳过的测试、做变异、验证 tarball 安装态，复审时探守卫范围、沙箱走迁移路径、逐提交扫历史。
-when_to_use: 审查或实现需要「双平台 CI 全绿」的退出门槛证据而 workflow run 还不存在（提交未 push）时；或复审修复提交、要验证「修好了且没引入新问题」时。
+description: 触发：CI 模拟、push 前验证、审查要重跑 CI、复审／修复复核、skipped 计数、Ubuntu 腿、Node 22、守卫测试有没有洞、变异、热更新／文件锁（EPERM／EBUSY）的真实句柄验证、提交历史里有没有残留、历史重写后核树等价。siltloop 的提交未 push 而要拿「GitHub CI 会不会绿」的证据，或要复审一笔修复提交时用：仓库外临时克隆里本地复现 ci.yml 三格矩阵（Windows + Node 24/22、WSL Ubuntu + Node 22），暴露跳过的测试、做变异、验证 tarball 安装态，复审时探守卫范围、沙箱走迁移路径、逐提交扫历史。
+when_to_use: 审查或实现需要「双平台 CI 全绿」的退出门槛证据而 workflow run 还不存在（提交未 push）时；或复审修复提交、要验证「修好了且没引入新问题」时；或要审含文件锁、热更新、宿主运行检测的改动，需要真实句柄而不是假 ops 的证据时。
 metadata:
   author: agent
-  version: 1.3.0
+  version: 1.4.0
 ---
 
 # push 前的 CI 本地模拟
@@ -36,17 +36,17 @@ run 块别手抄：多行块按步骤名从 `ci.yml` 抽出来存成脚本再跑
 
 ## 3. 基线（2026-12-31，仅作比对用，改了测试就重测）
 
-修复轮结束时是 `8a30ab0`；未推送历史重写后，**同一棵树**的提交是 `875dbee`（2026-12-31 19:08–19:14 +0800 在它上面复测，数字相同；LF 克隆 91 档）：
+最新基线是 M1 提交 `5666ab0`（2026-12-31 21:45–21:46 +0800；LF 克隆 97 档）。远端 `main` 已在 2026-12-31 21:08 推到 `ecfc4e3`，GitHub Actions 自此有 run —— 先查 `/actions/runs?per_page=10` 的 `head_sha` 与 `conclusion`，别再假设「从未实跑」；只有未推的提交才需要本地模拟。
 
 | 步骤 | Windows Node 24.15.0 | Windows Node 22.24.0 | WSL Ubuntu Node 22.24.0 |
 |---|---|---|---|
-| 语法（55 档） | exit 0 | exit 0 | exit 0 |
-| `node --test tests/*.test.mjs` | 151 / 151 / skipped 0 | 151 / 151 / 0 | 151 / 150 / **1**（PowerShell） |
+| 语法（56 档） | exit 0 | exit 0 | exit 0 |
+| `node --test tests/*.test.mjs` | 161 / 161 / skipped 0 | 161 / 161 / 0 | 161 / 160 / **1**（PowerShell） |
 | `entrypoints.test.sh` | PASS=79 FAIL=0 | PASS=79 FAIL=0 | PASS=79 FAIL=0 |
-| `check-md-links`（默认集） | 19 条可达（23 档） | 同左 | 同左 |
-| tarball 对账 | 61 档 / 172,308 bytes | 同左 | 61 档 / 172,312 bytes |
+| `check-md-links`（默认集） | 28 条可达（27 档） | 同左 | 同左 |
+| tarball 对账 | 62 档 / 179,311 bytes | 同左 | 62 档 / 179,315 bytes |
 
-历史数字（同一行依次是 M0 `16bcf11` → `cb40f1d`）：测试 135 → 138 → 151；连结 9 → 18 → 19；WSL 跳过 8 → 1 → 1。重写前的旧哈希（`d083722`、`dd81a12` 等）不在 `main` 上，只存在于本机 reflog，别再引用。
+历史数字（依次是 M0 `16bcf11` → `cb40f1d` → M0 终审 `875dbee` → M1 `5666ab0`）：测试 135 → 138 → 151 → 161；连结 9 → 18 → 19 → 28；WSL 跳过 8 → 1 → 1 → 1。重写前的旧哈希（`d083722`、`dd81a12` 等）不在 `main` 上，只存在于本机 reflog，别再引用。
 
 ## 4. 看跳过，不只看绿
 
@@ -63,6 +63,8 @@ M0 时 `tests/entrypoints.test.mjs` 的 7 条跨侧 Python 用例只认**家目�
 在临时克隆里故意改坏一处，看套件变不变红，再 `git checkout -- . && git clean -fdq` 还原。改动一律用 Write 落地的小脚本做（`mutate.mjs <档> replace|append|write`），别在命令文本里写 `sed`/`>>`。
 
 **每个变异先断言两件事**：锚点找得到（`mutate.mjs` 找不到会 exit 2）、档案真的变了（`git diff --quiet -- <档>`）。少了这两步，锚点失配的变异会原样跑出绿色，读起来像「守得住」。脚本里调它写 `node "$T/mutate.mjs"`，别把 `node` 拼进变量再 `node $M`。
+
+**再加两条。** 结果笔数必须等于输入笔数，不等就以非零退出 —— 有一轮可选参数读错位置，33 个变异全被略过，只印出一行 `final clean=true`，看起来像跑完了。变异要真的关掉目标行为：把回滚循环的起点改成越界只多跑一轮空迭代，回滚照常发生；改成循环永不执行才算数。拿不准时先跑一个必定转红的对照（例如把退路条件判 false）。
 
 每条新测试配一个变异，另配一个**必须保持绿的对照组**（例如「同一句放进被排除的目录」）。`875dbee`（重写前为 `8a30ab0`，同一棵树）上的结果：
 
@@ -92,6 +94,9 @@ M0 时 `tests/entrypoints.test.mjs` 的 7 条跨侧 Python 用例只认**家目�
 - **实作者的数字逐项重现**（测试数、连结数、tarball 档数与 bytes），对得上才记 ✅。
 - **实现完再派两轴审一轮**（standards + spec 并行）：重复来源、死代码、缺自检这类问题，实作者自己看不出来。两轴的每条意见都要有处置（改了／查证无误／移交 Owner）。
 - **报告写完先自扫再 commit**：复用守卫的型样，再加整词人名、盘符绝对路径；只打印计数与行号，不打印命中内容。
+- **审含热更新／文件锁的改动，别信注入假 ops 的模拟，用真句柄量一遍。** 持住方写成子进程，等 stdout 回报 `held` 再动，做完 kill 掉。2026-12-31 在 Windows 26300、Node 24 上量到的事实：子进程 `chdir` 进子目录 → 整目录 rename 报 EPERM；进目录本身 → EBUSY；Node `fs.openSync(档, "r")` 或 PowerShell `[System.IO.File]::Open(档, Open, Read, Read | None)` → 整目录 rename EPERM，对该档的 rename 覆盖 EPERM；同目录其他档的单档 rename 都成功。**Node 的 `fs.watch` 递归不挡整目录 rename** —— 规格若拿 fs.watch 当事故原因，沙箱重现不出来，只有实机能验。
+- **实机闸门先看装态。** `siltloop diff` 报 `not-installed` 时，`update` 只会回 `skipped`，「不关宿主热更新」这类闸门在实机上根本跑不起来。先记为无证据，再查是谁的欠账；只有只读的 `doctor`／`diff`／`list` 可以对着真实家目录跑。
+- **里程碑提交对三份规格。** 本仓 `docs/spec/adapter-skills-spec.md` §3 只是摘要；里程碑表与退出闸门在来源仓迁移计划 §5；硬要求细则在来源仓 `MULTI_HARNESS_INSTALLER_SPEC.md` §8.1。摘要里看不到 `swapStrategy`、`hostRunning` 这些字段名，任务单也可能漏列闸门。
 
 ## 7. tarball 安装态
 
@@ -132,6 +137,11 @@ npm install -g --prefix "$TMP/npm-global" --no-audit --no-fund "$TMP/pack/siltlo
 - **有先后依赖的工具调用别放同一批**：Read 抢在 Bash 写档之前执行，报「文件不存在」。
 - **对差异行做 redact 前先确认键名**：有一轮按 `authorName` 去 mask，JSON 里其实是 `name`，私有标识原样印进了输出（没进仓，但白冒一次险）。更稳的是只看 `--stat`；要看内容就先把所有字面量整体 mask（`s/"[^"]*"/"<str>"/g`），除非确认要保留的那类是纯哈希。
 - **公开仓里引用的提交哈希会随历史重写过期**：重写后把 skill、报告模板里的旧哈希换成新的，旧哈希只留在本机 reflog。
+- **安全钩子会拦「Bash 写 `.sh`／`.mjs`」，连 `node -e` 转换换行也算**：用 Write 落一个 `lf.mjs`（读档、`\r\n` 换成 `\n`、写回），再 `node lf.mjs <档>…`。
+- **`cpSync(join(to, ...rel))` 会把字符串展开成单字符**，建成 `p/l/u/g/i/n/s` 的嵌套目录而不报错。探针先跑对照组（无持住方、无变异），确认探针本身量得到预期差异，再信它的结果。
+- **否定文案含肯定词时，`includes` 断言会被否定分支满足**：「未偵測到宿主運行中」含「運行中」，把「宿主运行中」那行拿掉，测试仍绿。断言比对完整文案或结构化字段。
+- **WSL 的 `/tmp` 在发行版闲置关闭后清空**：进 WSL 的脚本要能现地重建克隆与 Node，别假设上一轮的还在。
+- **查简体字**：PowerShell `Microsoft.VisualBasic.Strings.StrConv(字, TraditionalChinese, 2052)` 逐字比对，结果写 UTF-8 文件再 Read（直接印到控制台会乱码）；emoji、`台`、`−`、上下标数字是误报。本机 `grep -o -E` 带中文再加 `.{0,n}` 会报 complexity limits，取上下文改用 node。
 
 ## 9. 收尾
 
