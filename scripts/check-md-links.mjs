@@ -6,8 +6,9 @@
 // 2026-11 的统一存放迁移挪动了三个仓库的交接文档，事后只查了记号，漏掉 5 处真链接。
 //
 // 用法：node scripts/check-md-links.mjs <仓库根> [要检查的文件或目录…]
-//   不给路径时用默认集：根目录 *.md、.agents/（不含 archive/ —— 归档逐字保留，旧链接有意不修）、docs/、subagents/
+//   不给路径时用默认集：根目录 *.md、.agents/（不含 archive/ —— 归档逐字保留，旧链接有意不修）、docs/、subagents/、plugins/、skills/
 //   传目录则递归；跳过 http(s) / mailto / 纯锚点，以及引用式链接定义。
+//   注意：带明确目标会整个取代默认集 —— CI 与 npm script 请用默认集，别再手抄一份清单。
 // 退出码：有断链 → 1；否则 0。
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";

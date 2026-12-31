@@ -50,6 +50,7 @@ If you previously installed components using `zcode-plugin`'s `scripts/harness.m
 ```bash
 npm test
 npm run check:links
+npm run check:tarball
 ```
 
 ## License

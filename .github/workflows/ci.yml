@@ -38,18 +38,6 @@ jobs:
         if: runner.os == 'Linux'
         run: bash plugins/project-guardrails/test/entrypoints.test.sh
       - name: Markdown links check
-        run: node scripts/check-md-links.mjs . README.md THIRD-PARTY-NOTICES.md subagents plugins skills
+        run: node scripts/check-md-links.mjs .
       - name: Verify npm package tarball
-        run: |
-          node -e '
-            const { execSync } = require("node:child_process");
-            const out = JSON.parse(execSync("npm pack --dry-run --json", { encoding: "utf8" }));
-            const files = new Set(out[0].files.map((f) => f.path));
-            for (const req of ["bin/siltloop.mjs", "LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "package.json"]) {
-              if (!files.has(req)) throw new Error("Missing required tarball entry: " + req);
-            }
-            for (const f of files) {
-              if (f.startsWith("tests/") || f.startsWith(".github/")) throw new Error("Unexpected tarball entry: " + f);
-            }
-            console.log("Tarball verified:", files.size, "files");
-          '
+        run: npm run check:tarball
