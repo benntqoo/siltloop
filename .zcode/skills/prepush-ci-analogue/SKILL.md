@@ -4,7 +4,7 @@ description: 触发：CI 模拟、push 前验证、审查要重跑 CI、复审�
 when_to_use: 审查或实现需要「双平台 CI 全绿」的退出门槛证据而 workflow run 还不存在（提交未 push）时；或复审修复提交、要验证「修好了且没引入新问题」时；或要审含文件锁、热更新、宿主运行检测的改动，需要真实句柄而不是假 ops 的证据时。
 metadata:
   author: agent
-  version: 1.4.0
+  version: 1.5.0
 ---
 
 # push 前的 CI 本地模拟
@@ -25,28 +25,28 @@ git -C "$TMP/fresh" ls-files --eol | awk '{print $1,$2}' | sort | uniq -c   # �
 | CI 格 | 本地替代 | 备注 |
 |---|---|---|
 | `windows-latest` + Node 24 | 本机 node | |
-| `windows-latest` + Node 22 | 官方 win-x64 zip → 校验 `SHASUMS256.txt` → 解压到独立目录 → `PATH=<目录>:$PATH` | 取 `https://nodejs.org/dist/latest-v22.x/`。**目录必须是 POSIX 路径**（`cygpath -u`）：给「盘符加正斜线」那种 Windows 样式路径会被静默忽略，这一格会悄悄落回原来的 node。每格开头断言 `node -v`，不是 22 就中止 |
-| `ubuntu-latest` + Node 22 | WSL Ubuntu 里克隆到 ext4（`/tmp`），`HOME` 指向隔离目录 | WSL 默认没有 node，同样下载 linux-x64 tar.xz 并 `sha256sum -c` |
+| `windows-latest` + Node 22 | 官方 win-x64 zip → 校验 `SHASUMS256.txt` → 解压到独立目录 → `PATH=<目录>:$PATH` | 取 `https://nodejs.org/dist/latest-v22.x/`。**目录必须是 POSIX 路径**（`cygpath -u`）：给「盘符加正斜线」那种 Windows 样式路径会被静默忽略，这一格会悄悄落回原来的 node。**前置时冒号不能少**：`PATH="<目录>:$PATH"`，写成 `PATH="<目录>$PATH"` 同样静默落回。每格开头断言 `node -v`，不是 22 就中止 |
+| `ubuntu-latest` + Node 22 | WSL Ubuntu 里克隆到 ext4（`/tmp`），`HOME` 指向隔离目录 | WSL 默认没有 node，同样下载 linux-x64 tar.xz 并 `sha256sum -c`。解压出来的目录带版本号（`node-v22.x.y-linux-x64`），用 `ls -d …/node-v22*-linux-x64/bin` 取，别写死 |
 
 环境变量照 CI 设：`PLUGIN_TELEMETRY=off CI=1`。每一步按 `ci.yml` 里该步骤的 **run 块原文**执行；语法步骤要用 `bash --noprofile --norc -eo pipefail -c "<原文>"` —— 这是 GitHub 对 `shell: bash` 的实际调用方式，少了 `-e` 就算 `node --check` 失败也不红。
 
-run 块别手抄：多行块按步骤名从 `ci.yml` 抽出来存成脚本再跑（抽取命令写在脚本文件里，别写在命令文本里）。在 node 里调 npm 必须走 shell 字符串（`execSync("npm pack --dry-run --json")`）；`execFileSync("npm", …)` 在 Windows 上 ENOENT，因为 npm 实际是 `npm.cmd`。
+run 块别手抄：按步骤名从 `ci.yml` 抽出来存成脚本再跑（抽取命令写在脚本文件里，别写在命令文本里）。`run:` 有两种写法 —— `run: |` 的多行块与 `run: node --test …` 的单行 —— 抽取脚本两种都要认；只认前者时，除语法步骤外的四步都会报 run block not found。在 node 里调 npm 必须走 shell 字符串（`execSync("npm pack --dry-run --json")`）；`execFileSync("npm", …)` 在 Windows 上 ENOENT，因为 npm 实际是 `npm.cmd`。
 
-两格 Windows 共用同一个克隆，必须**先后**跑；WSL 用自己的克隆，可以并行。变异会弄脏克隆，永远排在最后。
+两格 Windows 共用同一个克隆，必须**先后**跑；WSL 用自己的克隆，可以并行。变异会弄脏克隆，永远排在最后，且用单独的克隆 —— 探针如果从同一个克隆 `import` 源码，变异进行中会被带偏。
 
 ## 3. 基线（2026-12-31，仅作比对用，改了测试就重测）
 
-最新基线是 M1 提交 `5666ab0`（2026-12-31 21:45–21:46 +0800；LF 克隆 97 档）。远端 `main` 已在 2026-12-31 21:08 推到 `ecfc4e3`，GitHub Actions 自此有 run —— 先查 `/actions/runs?per_page=10` 的 `head_sha` 与 `conclusion`，别再假设「从未实跑」；只有未推的提交才需要本地模拟。
+最新基线是 M1 修复提交 `7b992d5`（2026-12-31 22:43–22:44 与 23:08 +0800；LF 克隆 98 档）。远端 `main` 已在 2026-12-31 21:08 推到 `ecfc4e3`，GitHub Actions 自此有 run —— 先查 `/actions/runs?per_page=10` 的 `head_sha` 与 `conclusion`，别再假设「从未实跑」；只有未推的提交才需要本地模拟。
 
 | 步骤 | Windows Node 24.15.0 | Windows Node 22.24.0 | WSL Ubuntu Node 22.24.0 |
 |---|---|---|---|
 | 语法（56 档） | exit 0 | exit 0 | exit 0 |
-| `node --test tests/*.test.mjs` | 161 / 161 / skipped 0 | 161 / 161 / 0 | 161 / 160 / **1**（PowerShell） |
+| `node --test tests/*.test.mjs` | 163 / 163 / skipped 0，20.7 s | 163 / 163 / 0，19.9 s | 163 / 162 / **1**（PowerShell），1.2 s |
 | `entrypoints.test.sh` | PASS=79 FAIL=0 | PASS=79 FAIL=0 | PASS=79 FAIL=0 |
-| `check-md-links`（默认集） | 28 条可达（27 档） | 同左 | 同左 |
-| tarball 对账 | 62 档 / 179,311 bytes | 同左 | 62 档 / 179,315 bytes |
+| `check-md-links`（默认集） | 28 条可达（28 档） | 同左 | 同左 |
+| tarball 对账 | 62 档 / 182,114 bytes | 同左 | 62 档 / 182,118 bytes |
 
-历史数字（依次是 M0 `16bcf11` → `cb40f1d` → M0 终审 `875dbee` → M1 `5666ab0`）：测试 135 → 138 → 151 → 161；连结 9 → 18 → 19 → 28；WSL 跳过 8 → 1 → 1 → 1。重写前的旧哈希（`d083722`、`dd81a12` 等）不在 `main` 上，只存在于本机 reflog，别再引用。
+历史数字（依次是 M0 `16bcf11` → `cb40f1d` → M0 终审 `875dbee` → M1 `5666ab0` → M1 修复 `7b992d5`）：测试 135 → 138 → 151 → 161 → 163；连结 9 → 18 → 19 → 28 → 28；WSL 跳过 8 → 1 → 1 → 1 → 1；Windows 测试耗时 7.4 s → 20.7 s（写入前探测宿主后，e2e 每次都真的呼叫 `tasklist`，单次约 400 ms）。重写前的旧哈希（`d083722`、`dd81a12` 等）不在 `main` 上，只存在于本机 reflog，别再引用。
 
 ## 4. 看跳过，不只看绿
 
@@ -62,7 +62,7 @@ M0 时 `tests/entrypoints.test.mjs` 的 7 条跨侧 Python 用例只认**家目�
 
 在临时克隆里故意改坏一处，看套件变不变红，再 `git checkout -- . && git clean -fdq` 还原。改动一律用 Write 落地的小脚本做（`mutate.mjs <档> replace|append|write`），别在命令文本里写 `sed`/`>>`。
 
-**每个变异先断言两件事**：锚点找得到（`mutate.mjs` 找不到会 exit 2）、档案真的变了（`git diff --quiet -- <档>`）。少了这两步，锚点失配的变异会原样跑出绿色，读起来像「守得住」。脚本里调它写 `node "$T/mutate.mjs"`，别把 `node` 拼进变量再 `node $M`。
+**每个变异先断言两件事**：锚点找得到（`mutate.mjs` 找不到会 exit 2）、档案真的变了（`git diff --quiet -- <档>`）。少了这两步，锚点失配的变异会原样跑出绿色，读起来像「守得住」。脚本里调它写 `node "$T/mutate.mjs"`，别把 `node` 拼进变量再 `node $M`。锚点写进清单前先 `grep -n -F` 看一眼实际缩排：有一轮两条锚点多写了两个空格，WSL 那一轮直接记成锚点失败。
 
 **再加两条。** 结果笔数必须等于输入笔数，不等就以非零退出 —— 有一轮可选参数读错位置，33 个变异全被略过，只印出一行 `final clean=true`，看起来像跑完了。变异要真的关掉目标行为：把回滚循环的起点改成越界只多跑一轮空迭代，回滚照常发生；改成循环永不执行才算数。拿不准时先跑一个必定转红的对照（例如把退路条件判 false）。
 
@@ -80,6 +80,7 @@ M0 时 `tests/entrypoints.test.mjs` 的 7 条跨侧 Python 用例只认**家目�
 ## 6. 复审一笔修复时
 
 - **前次审查给的修复方向是线索，不是答案。** 修复方向里的指令、修法自己先跑一遍再引用：M0 复审时，前次建议的 CI 指令漏了 `docs/`，前次要求的守卫测试把禁用词写进了公开仓 —— 两条都是照做才出问题，报告里要明写「前次更正」。
+- **给修复方向时多写两句：原本能走通的流程还能不能走，前提失败时会怎样。** M1 修复复审时，前次的「杂凑不同就拒绝」没区分「装的时候来源就不同」与「同源、另一个引用还没更新」，照做之后同源 copy 共享目标改源就无法 `update`；前次建议「对齐规格，第二次 rename 失败也降级」没写「还原成功才退回」这个前提，照做之后还原失败时会在空目录上完成热更新并回成功。两条都是这次修复自己带进来的回归。
 - **每条新测试配一个变异。** 新测试通过不等于有鉴别力；把它守的东西改坏，看它红不红。
 - **守卫类测试探三种位置。** 把禁用词分别放进「应该扫的路径」「被略过的路径」「未追踪的文件」，看三种结果 —— 前者该红，后者说明它扫的是工作树而不是追踪档。
 - **守卫是杂凑清单时（`1e0dc32` 起，重写前为 `b83a46a`），明文只放仓外。** 探针脚本从暂存目录的明文清单读词，植入后跑守卫，只打印计数与词的序号。三个细节：runner 会在堆栈里印出克隆的绝对路径（本身含私有标识），做泄漏检查前先剥掉绝对路径；路径探针会连带命中整词的帐号名，预期里要写上；仓内验不了 digest 对不对（格式合法的错值照样全绿），所以**改清单后必须跑明文探针**。
@@ -95,7 +96,13 @@ M0 时 `tests/entrypoints.test.mjs` 的 7 条跨侧 Python 用例只认**家目�
 - **实现完再派两轴审一轮**（standards + spec 并行）：重复来源、死代码、缺自检这类问题，实作者自己看不出来。两轴的每条意见都要有处置（改了／查证无误／移交 Owner）。
 - **报告写完先自扫再 commit**：复用守卫的型样，再加整词人名、盘符绝对路径；只打印计数与行号，不打印命中内容。
 - **审含热更新／文件锁的改动，别信注入假 ops 的模拟，用真句柄量一遍。** 持住方写成子进程，等 stdout 回报 `held` 再动，做完 kill 掉。2026-12-31 在 Windows 26300、Node 24 上量到的事实：子进程 `chdir` 进子目录 → 整目录 rename 报 EPERM；进目录本身 → EBUSY；Node `fs.openSync(档, "r")` 或 PowerShell `[System.IO.File]::Open(档, Open, Read, Read | None)` → 整目录 rename EPERM，对该档的 rename 覆盖 EPERM；同目录其他档的单档 rename 都成功。**Node 的 `fs.watch` 递归不挡整目录 rename** —— 规格若拿 fs.watch 当事故原因，沙箱重现不出来，只有实机能验。
-- **实机闸门先看装态。** `siltloop diff` 报 `not-installed` 时，`update` 只会回 `skipped`，「不关宿主热更新」这类闸门在实机上根本跑不起来。先记为无证据，再查是谁的欠账；只有只读的 `doctor`／`diff`／`list` 可以对着真实家目录跑。
+- **实机闸门先看装态。** `siltloop diff` 报 `not-installed` 时，`update` 只会回 `skipped`，「不关宿主热更新」这类闸门在实机上根本跑不起来。先记为无证据，再查是谁的欠账；只有只读的 `doctor`／`diff`／`list`／`update --dry-run`（dry-run 不写锁档：`planner` 里写锁档带着 `!dryRun` 条件）可以对着真实家目录跑。
+- **实机证据分两层看：状态层与动作层。** 状态层（锁档、安装态、时间戳、`doctor`）可以只读核对；动作层（宿主运行中真的换掉一档）只有对真实家目录跑 `update` 才能验，而审查红线不允许复审者这么做 —— 报告里写明哪层验了、哪层没有，并请 Owner 在任务档写明是否授权。
+- **`update --force` 证明不了逐档热更新。** 来源没变时逐档阶段全部是「内容相同跳过」，一档都没换。目录有没有被换看时间戳：整目录 rename（走再搬回来）只改 **ctime**，birth 与 mtime 都不变（Windows 26300 实量）；ctime 停在安装那一刻，就表示 `update` 期间第一次 rename 就失败了。要验「真的换掉一档」，对安装态做一次漂移（给一个 owned 档多加一行）再跑不带 `--force` 的 `update`。
+- **第二次目录 rename 没有注入缝。** `fsOps.renameDirSync` 只管第一次（目标 → 备份），第二次（暂存夹 → 目标）与还原是直接调 `renameSync`。要在暂存夹里放句柄，得在第一次 rename 的注入点里同步起一个持住方。
+- **同步持住方要靠文件信号。** `executeActions` 是同步的，注入点里不能 await；`Atomics.wait` 会挡住主线程，收不到子进程的 stdout，永远等不到 `held`。让持住方拿到句柄后写一个 readyFile，注入点轮询它是否存在。
+- **探针的「受害者」先对安装态选。** adapter 渲染出的档集不等于来源档集（memory-loop 来源里有 README.md，渲染出的那 11 档没有）；按来源目录挑档会读到 ENOENT。
+- **持住方的共享模式决定后果。** Node `openSync` 的句柄允许删除：暂存夹清得掉、备份还原得了；PowerShell `FileShare.Read` 的不许删：暂存夹清不掉或备份还原不了。两种都要跑 —— 退路在「清不掉／还原不了」时的表现才是该报的。
 - **里程碑提交对三份规格。** 本仓 `docs/spec/adapter-skills-spec.md` §3 只是摘要；里程碑表与退出闸门在来源仓迁移计划 §5；硬要求细则在来源仓 `MULTI_HARNESS_INSTALLER_SPEC.md` §8.1。摘要里看不到 `swapStrategy`、`hostRunning` 这些字段名，任务单也可能漏列闸门。
 
 ## 7. tarball 安装态
@@ -140,7 +147,9 @@ npm install -g --prefix "$TMP/npm-global" --no-audit --no-fund "$TMP/pack/siltlo
 - **安全钩子会拦「Bash 写 `.sh`／`.mjs`」，连 `node -e` 转换换行也算**：用 Write 落一个 `lf.mjs`（读档、`\r\n` 换成 `\n`、写回），再 `node lf.mjs <档>…`。
 - **`cpSync(join(to, ...rel))` 会把字符串展开成单字符**，建成 `p/l/u/g/i/n/s` 的嵌套目录而不报错。探针先跑对照组（无持住方、无变异），确认探针本身量得到预期差异，再信它的结果。
 - **否定文案含肯定词时，`includes` 断言会被否定分支满足**：「未偵測到宿主運行中」含「運行中」，把「宿主运行中」那行拿掉，测试仍绿。断言比对完整文案或结构化字段。
-- **WSL 的 `/tmp` 在发行版闲置关闭后清空**：进 WSL 的脚本要能现地重建克隆与 Node，别假设上一轮的还在。
+- **WSL 的 `/tmp` 在发行版闲置关闭后清空**：进 WSL 的脚本要能现地重建克隆与 Node，别假设上一轮的还在；结果档在脚本结尾就 `cp` 到 `/mnt/c/…`，跑完再去取已经没了。
+- **`tests/hook-fail-open.test.mjs` 的生产遥测守卫在本机会误红**：它比对 `~/.zcode/hooks/plugin-telemetry.jsonl` 前后大小，而正在运行的 ZCode 会话自己的钩子会往那个档写（有一轮多了 101 bytes）。只有它一条失败就重跑；跑变异的二十秒窗口里少做会触发钩子的操作。Node 24 的 spec 报告器里失败标记是 `✖`，筛失败用例别只认 TAP 的 `not ok`。
+- **探针自己组的 env 要先删再合并**：`runCli` 若先 `{ ...process.env, ...env }` 再 `delete`，会把探针设的环境变量也删掉，10 个案例全变成「没有环境变量」而且看起来合理。预期里放一条「应该选环境变量」的对照组，先看它。
 - **查简体字**：PowerShell `Microsoft.VisualBasic.Strings.StrConv(字, TraditionalChinese, 2052)` 逐字比对，结果写 UTF-8 文件再 Read（直接印到控制台会乱码）；emoji、`台`、`−`、上下标数字是误报。本机 `grep -o -E` 带中文再加 `.{0,n}` 会报 complexity limits，取上下文改用 node。
 
 ## 9. 收尾
