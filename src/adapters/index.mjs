@@ -1,9 +1,11 @@
-// src/adapters/index.mjs — Adapter 註冊表（M4：antigravity / zcode / minimax ＋ codex / opencode / gemini-cli / workbuddy 技能層）。
+// src/adapters/index.mjs — Adapter 註冊表（M5：antigravity / zcode / minimax / pi / deepseek ＋ codex / opencode / gemini-cli / workbuddy 技能層）。
 import { antigravityAdapter } from "./antigravity.mjs";
 import { codexAdapter } from "./codex.mjs";
+import { deepseekAdapter } from "./deepseek.mjs";
 import { geminiCliAdapter } from "./gemini-cli.mjs";
 import { minimaxAdapter } from "./minimax.mjs";
 import { opencodeAdapter } from "./opencode.mjs";
+import { piAdapter } from "./pi.mjs";
 import { workbuddyAdapter } from "./workbuddy.mjs";
 import { zcodeAdapter } from "./zcode.mjs";
 
@@ -15,6 +17,8 @@ export const ADAPTERS = new Map([
   [workbuddyAdapter.id, workbuddyAdapter],
   [zcodeAdapter.id, zcodeAdapter],
   [minimaxAdapter.id, minimaxAdapter],
+  [piAdapter.id, piAdapter],
+  [deepseekAdapter.id, deepseekAdapter],
 ]);
 
 /** 這些 adapter 宣告能裝的組件名。CLI 驗證 --only／--exclude 與文件聲明守衛共用同一份，不各自重算。 */

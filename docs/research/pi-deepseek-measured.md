@@ -2,7 +2,7 @@
 
 - **實測日期**：2027-01-01
 - **實測環境**：Windows（本機已安裝 CLI 與運行時）
-  - **Pi**：`@earendil-works/pi-coding-agent` `1.12.0`（`C:\Users\Ben\.pi\agent\bin\pi.ps1`）
+  - **Pi**：`@earendil-works/pi-coding-agent` `1.12.0`（`~/.pi/agent/bin/pi.ps1`）
   - **DeepSeek Harness (`dsh`)**：`0.4.0-rc.2`（`D:\IDE\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`）
 - **對照基準**：[subagent-hook-support.md](subagent-hook-support.md)（L2 文件查證）與 [project-agents-skills-support.md](project-agents-skills-support.md)（L2 文件查證）。
 - **驗證方式**：於倉外臨時隔離 Git 倉庫建立探針（實體目錄 `probe-direct`、Windows NTFS Directory Junction `probe-junction`、二層巢狀 `nested/probe-nested`、同名衝突 `probe-conflict`、子目錄 `packages/sub/.agents/skills/probe-subdir`、專案擴充 `.pi/extensions/probe-hook.ts`），分別以 **Pi `pi --mode rpc --no-session --offline`** 與 **DeepSeek Harness 內建 `SkillRegistry` + `FileSystemSkillProvider`** 實跑驗證，並交叉查證兩者已安裝套件原始碼。

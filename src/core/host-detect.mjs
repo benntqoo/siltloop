@@ -10,6 +10,8 @@ export const HOST_PROCESS_SIGNATURES = {
   workbuddy: [/\bworkbuddy(?:\.exe)?\b/i],
   zcode: [/\bzcode(?:\.exe)?\b/i],
   minimax: [/\bminimax(?:\s+code)?(?:\.exe)?\b/i, /\bmcode(?:\.exe)?\b/i],
+  pi: [/\bpi(?:\.exe)?\b/i],
+  deepseek: [/\bdeepseek\s+harness(?:\.exe)?\b/i, /\bdsh(?:\.exe)?\b/i],
 };
 
 /** 判斷錯誤是否屬於 Windows／POSIX 檔案占用鎖定錯誤（EPERM / EBUSY）。 */

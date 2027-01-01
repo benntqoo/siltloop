@@ -1453,3 +1453,112 @@ test("M4 MiniMax 全鏈沙箱：全組件安裝、共享 .agents/skills、shim �
   assert.equal(existsSync(join(fakeProj, ".minimax", "plugins", "siltloop-agent-implementer")), false);
   assert.equal(readFileSync(join(customPlug, "keep.txt"), "utf-8"), "user-owned\n", "owned-only 卸載絕不可動使用者自訂插件");
 });
+
+test("M5 Pi + DeepSeek 專案級共同安裝（共享標準技能＋共享降級 subagent 技能零衝突、實跑 Pi ExtensionAPI 橋與 DeepSeek Cordis 插件、doctor 檢查與引用計數卸載）", async () => {
+  const fakeRepo = makeTempRepoCopy();
+  const scratch = tmp("inst-e2e-m5-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  const lockPath = join(fakeProj, ".agents", ".siltloop-lock.json");
+  mkdirSync(join(fakeHome, ".pi", "agent"), { recursive: true });
+  mkdirSync(join(fakeHome, ".dsh"), { recursive: true });
+  mkdirSync(join(fakeProj, ".git"), { recursive: true });
+  mkdirSync(join(fakeProj, ".agents"), { recursive: true });
+  writeFileSync(
+    join(fakeProj, ".agents", "guardrails.json"),
+    JSON.stringify({
+      version: 1,
+      context: ["M5_GUARDRAIL_CONTEXT"],
+      rules: [
+        { tool: "Bash", pattern: "^\\s*npm\\s+install\\b", action: "deny", reason: "請改用 pnpm" },
+        { tool: "Write", pattern: "\\.env$", action: "ask", reason: "寫入 .env 需確認" },
+      ],
+    }),
+  );
+
+  // 1. 同時安裝 pi 與 deepseek（--scope project）→ 零 ConflictError，共享標準技能與 4 個降級子代理技能
+  const inst = runCliInCopy(
+    ["install", "--harness", "pi,deepseek", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(inst.exitCode, 0, JSON.stringify(inst.payload));
+
+  const sharedCross = join(fakeProj, ".agents", "skills", "cross-review");
+  const sharedDoc = join(fakeProj, ".agents", "skills", "doc-protocol");
+  const sharedImplSub = join(fakeProj, ".agents", "skills", "siltloop-subagent-implementer");
+  LINKS.push(sharedCross, sharedDoc);
+
+  assert.equal(isLink(sharedCross), true);
+  assert.equal(isLink(sharedDoc), true);
+  assert.equal(isLink(sharedImplSub), false);
+  assert.equal(existsSync(join(sharedImplSub, "SKILL.md")), true);
+
+  // 2. doctor 檢查：0 hardFails；Pi 輸出 requiresProjectTrust WARN 與 .pi/extensions Trust WARN；D7 全部 PASS
+  const doc = runCliInCopy(
+    ["doctor", "--harness", "pi,deepseek", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(doc.exitCode, 0, JSON.stringify(doc.payload));
+  assert.equal(doc.payload.hardFails, 0);
+  assert.ok(doc.payload.checks.some((c) => c.code === "D7" && c.severity === "WARN" && c.message.includes("requiresProjectTrust")));
+  assert.ok(doc.payload.checks.some((c) => c.code === "D5" && c.severity === "PASS" && c.subject.startsWith("pi:")));
+  assert.ok(doc.payload.checks.some((c) => c.code === "D5" && c.severity === "PASS" && c.subject.startsWith("deepseek:")));
+
+  // 3. 動態 import 已安裝的 Pi project-guardrails ExtensionAPI 橋並實跑真實 pretooluse-guard.mjs
+  const piPgEntry = new URL(`file:///${join(fakeProj, ".pi", "extensions", "project-guardrails", "index.js").replace(/\\/g, "/")}`).href;
+  const { default: piPgFactory } = await import(piPgEntry);
+  const piHandlers = new Map();
+  piPgFactory({
+    on: (ev, fn) => {
+      piHandlers.set(ev, fn);
+      return () => {};
+    },
+    registerCommand: () => {},
+  });
+  piHandlers.get("session_start")({ reason: "startup" }, { cwd: fakeProj });
+  const piStart = piHandlers.get("before_agent_start")({ prompt: "hello" }, { cwd: fakeProj });
+  assert.match(piStart.message.content, /M5_GUARDRAIL_CONTEXT/);
+  const piDeny = piHandlers.get("tool_call")({ toolName: "bash", input: { command: "npm install lodash" } }, { cwd: fakeProj });
+  assert.equal(piDeny.block, true);
+  assert.match(piDeny.reason, /請改用 pnpm/);
+
+  // 4. 動態 import 已安裝的 DeepSeek project-guardrails Cordis 插件並實跑真實 pretooluse-guard.mjs
+  const dshPgEntry = new URL(`file:///${join(fakeProj, ".dsh", "plugins", "project-guardrails", "index.mjs").replace(/\\/g, "/")}`).href;
+  const dshPgMod = await import(dshPgEntry);
+  assert.equal(dshPgMod.name, "siltloop-project-guardrails");
+  const dshHandlers = new Map();
+  dshPgMod.apply({ on: (ev, fn) => dshHandlers.set(ev, fn) }, { cwd: fakeProj });
+
+  const dshDeny = await dshHandlers.get("tools/pre-execute")(
+    { name: "bash", arguments: { command: "npm install lodash" }, cwd: fakeProj },
+    async () => ({ kind: "allow" }),
+  );
+  assert.equal(dshDeny.kind, "deny");
+  assert.match(dshDeny.reason, /請改用 pnpm/);
+
+  const dshAsk = await dshHandlers.get("tools/pre-execute")(
+    { name: "write_file", arguments: { path: join(fakeProj, ".env") }, cwd: fakeProj },
+    async () => ({ kind: "allow" }),
+  );
+  assert.equal(dshAsk.kind, "ask");
+  assert.match(dshAsk.reason, /需確認/);
+
+  // 5. 卸載 pi → 共享標準技能與降級 subagent 技能因 deepseek 仍持有引用而保留；再卸載 deepseek → 乾淨清除
+  const unPi = runCliInCopy(
+    ["uninstall", "--harness", "pi", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(unPi.exitCode, 0);
+  assert.equal(existsSync(join(fakeProj, ".pi", "extensions", "project-guardrails")), false);
+  assert.equal(isLink(sharedCross), true, "deepseek 仍引用 cross-review，不可刪除");
+  assert.equal(existsSync(join(sharedImplSub, "SKILL.md")), true, "deepseek 仍引用降級子代理技能，不可刪除");
+
+  const unDsh = runCliInCopy(
+    ["uninstall", "--harness", "deepseek", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(unDsh.exitCode, 0);
+  assert.equal(existsSync(join(fakeProj, ".dsh", "plugins", "project-guardrails")), false);
+  assert.equal(isLink(sharedCross), false);
+  assert.equal(existsSync(sharedImplSub), false);
+});

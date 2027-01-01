@@ -9,9 +9,11 @@ import { fileURLToPath } from "node:url";
 import { ADAPTERS } from "../src/adapters/index.mjs";
 import { antigravityAdapter } from "../src/adapters/antigravity.mjs";
 import { codexAdapter } from "../src/adapters/codex.mjs";
+import { deepseekAdapter } from "../src/adapters/deepseek.mjs";
 import { geminiCliAdapter } from "../src/adapters/gemini-cli.mjs";
 import { minimaxAdapter, translateSubagentToolsForMinimax } from "../src/adapters/minimax.mjs";
 import { opencodeAdapter } from "../src/adapters/opencode.mjs";
+import { piAdapter } from "../src/adapters/pi.mjs";
 import { workbuddyAdapter } from "../src/adapters/workbuddy.mjs";
 import { checkZcodeMetadataBudget, reconcileZcodeMarketplace, zcodeAdapter } from "../src/adapters/zcode.mjs";
 import { createDirLink, removeLinkOnly } from "../src/core/fs-ops.mjs";
@@ -19,10 +21,20 @@ import { hashDirectory } from "../src/core/hash.mjs";
 import { detectRunningHost } from "../src/core/host-detect.mjs";
 import { buildZcodePayload, mapAgyToolToZcode, translateOutput } from "../src/shims/antigravity-hook.mjs";
 import {
+  buildSiltloopPayload as buildDshPayload,
+  createDeepSeekCordisPlugin,
+  mapDshToolToZcode,
+} from "../src/shims/deepseek-cordis-bridge.mjs";
+import {
   buildSiltloopPayload as buildMinimaxPayload,
   mapMinimaxToolToZcode,
   translateOutput as translateMinimaxOutput,
 } from "../src/shims/minimax-hook.mjs";
+import {
+  buildSiltloopPayload as buildPiPayload,
+  createPiExtension,
+  mapPiToolToZcode,
+} from "../src/shims/pi-extension-bridge.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SHIM_PATH = join(REPO_ROOT, "src", "shims", "antigravity-hook.mjs");
@@ -297,14 +309,17 @@ test("antigravity-hook shim（R9+R10）：正常轉譯＋子鉤子非零失敗�
   assert.match(rSlow.stderr, /\[antigravity-hook fail_open\].*reason=timeout/);
 });
 
-test("M1/M2/M3/M4 capabilities 契約斷言（adapter-skills-spec §2.1 & subagent-hook-support §4.3）：7 個 adapter 齊全、排除 gemini-desktop", () => {
+test("M1/M2/M3/M4/M5 capabilities 契約斷言（adapter-skills-spec §2.1 & pi-deepseek-measured §5）：9 個 adapter 齊全、排除 gemini-desktop", () => {
   const VALID_PRECEDENCE = new Set(["same", "agents_first", "native_first", "native_only"]);
   const VALID_SCOPE = new Set(["project", "user"]);
   const VALID_MODE = new Set(["junction", "copy"]);
-  const VALID_HOOK_LOC = new Set(["plugin_root", "settings_json", "hooks_json", "js_plugin"]);
+  const VALID_HOOK_LOC = new Set(["plugin_root", "settings_json", "hooks_json", "js_plugin", "cordis_plugin"]);
   const VALID_SUBAGENT_FMT = new Set(["markdown", "toml", "extension", "none"]);
 
-  assert.deepEqual([...ADAPTERS.keys()], ["antigravity", "codex", "opencode", "gemini-cli", "workbuddy", "zcode", "minimax"]);
+  assert.deepEqual(
+    [...ADAPTERS.keys()],
+    ["antigravity", "codex", "opencode", "gemini-cli", "workbuddy", "zcode", "minimax", "pi", "deepseek"],
+  );
   assert.equal(ADAPTERS.has("gemini-desktop"), false, "D-SK2：消費版 Gemini Desktop 必須明確排除");
 
   for (const [id, adapter] of ADAPTERS) {
@@ -436,6 +451,46 @@ test("M1/M2/M3/M4 capabilities 契約斷言（adapter-skills-spec §2.1 & subage
   assert.equal(minimaxAdapter.capabilities.supportsJunction, "unverified");
   assert.equal(minimaxAdapter.capabilities.maxSkillDepth, 1);
   assert.equal(minimaxAdapter.capabilities.requiresProjectTrust, false);
+
+  // M5：pi 全欄核對（pi-deepseek-measured §5）
+  assert.equal(piAdapter.capabilities.plugins, true);
+  assert.deepEqual(piAdapter.capabilities.hookEvents, ["SessionStart", "PreToolUse", "PostToolUse", "Stop"]);
+  assert.equal(piAdapter.capabilities.hookHandlerType, "js_plugin");
+  assert.equal(piAdapter.capabilities.hookProtocol, "pi_extension_api");
+  assert.equal(piAdapter.capabilities.hookConfigLocation, "js_plugin");
+  assert.equal(piAdapter.capabilities.hookTrustGate, true);
+  assert.equal(piAdapter.capabilities.subagentFormat, "extension");
+  assert.equal(piAdapter.capabilities.skills, true);
+  assert.equal(piAdapter.capabilities.subagents, false);
+  assert.equal(piAdapter.capabilities.projectSkillsDir, ".agents/skills");
+  assert.equal(piAdapter.capabilities.nativeProjectSkillsDir, ".pi/skills");
+  assert.equal(piAdapter.capabilities.userSkillsDir, "~/.agents/skills");
+  assert.equal(piAdapter.capabilities.defaultSkillScope, "project");
+  assert.equal(piAdapter.capabilities.nativeVsAgentsPrecedence, "native_first");
+  assert.equal(piAdapter.capabilities.defaultSkillMode, "junction");
+  assert.equal(piAdapter.capabilities.supportsJunction, true);
+  assert.equal(piAdapter.capabilities.maxSkillDepth, 1);
+  assert.equal(piAdapter.capabilities.requiresProjectTrust, true);
+
+  // M5：deepseek 全欄核對（pi-deepseek-measured §5）
+  assert.equal(deepseekAdapter.capabilities.plugins, true);
+  assert.deepEqual(deepseekAdapter.capabilities.hookEvents, ["SessionStart", "PreToolUse", "PostToolUse"]);
+  assert.equal(deepseekAdapter.capabilities.hookHandlerType, "cordis_plugin");
+  assert.equal(deepseekAdapter.capabilities.hookProtocol, "cordis_waterfall");
+  assert.equal(deepseekAdapter.capabilities.hookConfigLocation, "cordis_plugin");
+  assert.equal(deepseekAdapter.capabilities.hookTrustGate, false);
+  assert.equal(deepseekAdapter.capabilities.subagentFormat, "none");
+  assert.equal(deepseekAdapter.capabilities.skills, true);
+  assert.equal(deepseekAdapter.capabilities.subagents, false);
+  assert.equal(deepseekAdapter.capabilities.projectSkillsDir, ".agents/skills");
+  assert.equal(deepseekAdapter.capabilities.nativeProjectSkillsDir, ".dsh/skills");
+  assert.equal(deepseekAdapter.capabilities.userSkillsDir, "~/.agents/skills");
+  assert.equal(deepseekAdapter.capabilities.defaultSkillScope, "project");
+  assert.equal(deepseekAdapter.capabilities.nativeVsAgentsPrecedence, "native_first");
+  assert.equal(deepseekAdapter.capabilities.defaultSkillMode, "junction");
+  assert.equal(deepseekAdapter.capabilities.supportsJunction, true);
+  assert.equal(deepseekAdapter.capabilities.maxSkillDepth, 1);
+  assert.equal(deepseekAdapter.capabilities.requiresProjectTrust, false);
 });
 
 test("M2 首批技能 Adapter（codex / opencode / gemini-cli / workbuddy）plan 與 detect 契約", () => {
@@ -1443,4 +1498,265 @@ test("M4 審查修復（S1–S5）：環境變數不誤 break、無矛盾 agents
   const pAgent = buildMinimaxPayload({ hook_event_name: "PreToolUse", cwd: fakeProj, tool_name: "agent" });
   assert.equal(pAgent.tool_name, "Agent");
   assert.equal(pAgent.raw_tool_name, "agent");
+});
+
+test("M5 piAdapter detect / plan / checkContract 與 Pi ExtensionAPI 橋接器契約", () => {
+  const scratch = tmp("inst-m5-pi-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  const envPiDir = join(scratch, "env-pi");
+  mkdirSync(join(fakeHome, ".pi", "agent"), { recursive: true });
+  mkdirSync(fakeProj, { recursive: true });
+  mkdirSync(envPiDir, { recursive: true });
+
+  // 1. detect：default_home、PI_CODING_AGENT_DIR、cli_home、PATH pi CLI
+  const dDef = piAdapter.detect({ homeDir: fakeHome, env: {}, projectRoot: fakeProj });
+  assert.equal(dDef.installed, true);
+  assert.equal(dDef.resolvedFrom, "default_home");
+  assert.equal(dDef.pluginsDir, join(fakeHome, ".pi", "agent", "extensions"));
+  assert.equal(dDef.projectPluginsDir, join(fakeProj, ".pi", "extensions"));
+  assert.equal(dDef.projectSkillsDir, join(fakeProj, ".agents", "skills"));
+
+  const dEnv = piAdapter.detect({ homeDir: fakeHome, env: { PI_CODING_AGENT_DIR: envPiDir }, projectRoot: fakeProj });
+  assert.equal(dEnv.resolvedFrom, "env");
+  assert.equal(dEnv.configRoot, envPiDir);
+
+  const dHomeExplicit = piAdapter.detect({
+    homeDir: fakeHome,
+    homeExplicit: true,
+    env: { PI_CODING_AGENT_DIR: envPiDir },
+  });
+  assert.equal(dHomeExplicit.resolvedFrom, "cli_home");
+
+  // 2. plan（project scope）：3 Pi extensions + 2 shared skills（junction）+ 4 degraded subagent skills（copy, depth=1）
+  const acts = piAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "project",
+    mode: "auto",
+    homeDir: fakeHome,
+    projectRoot: fakeProj,
+    env: {},
+  });
+  assert.equal(acts.length, 9);
+  const plugins = acts.filter((a) => a.kind === "plugin");
+  const skills = acts.filter((a) => a.kind === "skill");
+  assert.equal(plugins.length, 3);
+  assert.equal(skills.length, 6);
+
+  for (const p of plugins) {
+    assert.equal(p.targetPath, join(fakeProj, ".pi", "extensions", p.name));
+    assert.ok(p.files["index.js"]);
+    assert.ok(p.files["package.json"]);
+    assert.ok(p.files["shims/pi-extension-bridge.mjs"]);
+    assert.ok(p.degraded.some((d) => d.includes("Project Trust")));
+  }
+
+  const implSkill = skills.find((s) => s.name === "implementer");
+  assert.ok(implSkill);
+  assert.equal(implSkill.mode, "copy");
+  assert.equal(implSkill.targetPath, join(fakeProj, ".agents", "skills", "siltloop-subagent-implementer"));
+  assert.match(implSkill.files["SKILL.md"], /^name: siltloop-subagent-implementer$/m);
+  assert.ok(implSkill.degraded.some((d) => d.includes("subagents -> skills")));
+
+  // 3. pi-extension-bridge 單元測試：工具名正規化、session_start+before_agent_start、tool_call block、agent_before_settle continue
+  assert.equal(mapPiToolToZcode("bash"), "Bash");
+  assert.equal(mapPiToolToZcode("powershell"), "Bash");
+  assert.equal(mapPiToolToZcode("find"), "Glob");
+  assert.equal(mapPiToolToZcode("custom_tool"), "custom_tool");
+
+  const payload = buildPiPayload("PreToolUse", { toolName: "powershell", input: { command: "rm -rf /", path: "a.txt" }, toolCallId: "tc1" }, { cwd: fakeProj });
+  assert.equal(payload.tool_name, "Bash");
+  assert.equal(payload.raw_tool_name, "powershell");
+  assert.equal(payload.tool_input.file_path, "a.txt");
+
+  const registered = new Map();
+  const commands = [];
+  const fakePi = {
+    on(ev, fn) {
+      registered.set(ev, fn);
+      return () => {};
+    },
+    registerCommand(name, opts) {
+      commands.push({ name, opts });
+    },
+  };
+  const ext = createPiExtension({
+    pluginName: "demo",
+    pluginRoot: scratch,
+    hooks: {
+      SessionStart: ["s1"],
+      PreToolUse: ["g1"],
+      PostToolUse: ["p1"],
+      Stop: ["st1"],
+    },
+    runHook: (name) => {
+      if (name === "s1") return { hookSpecificOutput: { additionalContext: "SESSION_CTX" } };
+      if (name === "g1") return { hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "NO_DANGER" } };
+      if (name === "p1") return { hookSpecificOutput: { additionalContext: "POST_NOTE" } };
+      if (name === "st1") return { decision: "block", reason: "NUDGE_SKILL" };
+      return null;
+    },
+  });
+  ext(fakePi);
+  assert.equal(commands[0].name, "siltloop-demo");
+
+  registered.get("session_start")({ reason: "startup" }, { cwd: fakeProj });
+  const bas1 = registered.get("before_agent_start")({ prompt: "hi" }, { cwd: fakeProj });
+  assert.equal(bas1.message.content, "SESSION_CTX");
+  assert.equal(registered.get("before_agent_start")({ prompt: "hi2" }, { cwd: fakeProj }), undefined, "SessionStart 注入應為一次性");
+
+  const tcRes = registered.get("tool_call")({ toolName: "bash", input: { command: "bad" } }, { cwd: fakeProj });
+  assert.deepEqual(tcRes, { block: true, reason: "NO_DANGER" });
+
+  const trRes = registered.get("tool_result")({ toolName: "read", content: [{ type: "text", text: "ok" }] }, { cwd: fakeProj });
+  assert.equal(trRes.content.length, 2);
+  assert.equal(trRes.content[1].text, "POST_NOTE");
+
+  const stopRes = registered.get("agent_before_settle")(
+    { outcome: "completed", context: { contextMessages: [{ role: "assistant", content: "done" }] } },
+    { cwd: fakeProj },
+  );
+  assert.equal(stopRes.continue, true);
+  assert.equal(stopRes.entries[0].type, "custom_message");
+  assert.equal(stopRes.entries[0].content, "NUDGE_SKILL");
+
+  // 4. checkContract：缺 index.js 回 FAIL；project scope 合法擴充附帶 Trust WARN + PASS
+  const badPiPlug = join(scratch, "bad-pi-plug");
+  mkdirSync(badPiPlug, { recursive: true });
+  const badChecks = piAdapter.checkContract(
+    { homeDir: fakeHome, env: {} },
+    [{ id: "pi:project:plugin:memory-loop", kind: "plugin", scope: "project", name: "memory-loop", targetPath: badPiPlug }],
+  );
+  assert.ok(badChecks.some((c) => c.severity === "FAIL" && c.message.includes("index.js")));
+});
+
+test("M5 deepseekAdapter detect / plan / checkContract 與 DeepSeek Cordis 插件橋接器契約", async () => {
+  const scratch = tmp("inst-m5-dsh-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  const envDshDir = join(scratch, "env-dsh");
+  mkdirSync(join(fakeHome, ".dsh"), { recursive: true });
+  mkdirSync(fakeProj, { recursive: true });
+  mkdirSync(envDshDir, { recursive: true });
+
+  // 1. detect：default_home、DSH_HOME、host-detect
+  const dDef = deepseekAdapter.detect({ homeDir: fakeHome, env: {}, projectRoot: fakeProj });
+  assert.equal(dDef.installed, true);
+  assert.equal(dDef.resolvedFrom, "default_home");
+  assert.equal(dDef.pluginsDir, join(fakeHome, ".dsh", "plugins"));
+  assert.equal(dDef.projectPluginsDir, join(fakeProj, ".dsh", "plugins"));
+  assert.equal(dDef.projectSkillsDir, join(fakeProj, ".agents", "skills"));
+
+  const dEnv = deepseekAdapter.detect({ homeDir: fakeHome, env: { DSH_HOME: envDshDir }, projectRoot: fakeProj });
+  assert.equal(dEnv.resolvedFrom, "env");
+  assert.equal(dEnv.configRoot, envDshDir);
+
+  const dshHost = detectRunningHost("deepseek", {
+    listProcesses: () => ({ ok: true, names: ["DeepSeek Harness.exe"], method: "mock" }),
+  });
+  assert.equal(dshHost.running, true);
+  assert.deepEqual(dshHost.matchedProcesses, ["DeepSeek Harness.exe"]);
+
+  // 2. plan（project scope）：3 Cordis plugins（絕不產出 .dsh/hooks.json）+ 2 shared skills + 4 degraded subagent skills
+  const dshActs = deepseekAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "project",
+    mode: "auto",
+    homeDir: fakeHome,
+    projectRoot: fakeProj,
+    env: {},
+  });
+  const piActs = piAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "project",
+    mode: "auto",
+    homeDir: fakeHome,
+    projectRoot: fakeProj,
+    env: {},
+  });
+  assert.equal(dshActs.length, 9);
+  for (const p of dshActs.filter((a) => a.kind === "plugin")) {
+    assert.equal(p.targetPath, join(fakeProj, ".dsh", "plugins", p.name));
+    assert.equal(p.files["hooks/hooks.json"], undefined, "DSH 0.4.0-rc.2 不讀 hooks.json，不可產出");
+    assert.ok(p.files["package.json"]);
+    assert.ok(p.files["index.mjs"]);
+    assert.ok(p.files["cordis.patch.yml"]);
+    assert.ok(p.files["shims/deepseek-cordis-bridge.mjs"]);
+  }
+
+  // 關鍵共享契約：pi 與 deepseek 的 4 個降級 subagent skill 產出必須位元組與雜湊完全一致，確保雙開零衝突
+  for (const sub of ["implementer", "researcher", "spec-reviewer", "standards-reviewer"]) {
+    const aPi = piActs.find((a) => a.name === sub);
+    const aDsh = dshActs.find((a) => a.name === sub);
+    assert.equal(aPi.targetPath, aDsh.targetPath);
+    assert.equal(aPi.mode, "copy");
+    assert.equal(aDsh.mode, "copy");
+    assert.equal(aPi.sourceSha256, aDsh.sourceSha256);
+    assert.equal(aPi.renderedSha256, aDsh.renderedSha256);
+  }
+
+  // 3. deepseek-cordis-bridge 單元測試：tools/pre-execute deny/ask/allow、tools/post-execute block & additionalContexts
+  assert.equal(mapDshToolToZcode("run_command"), "Bash");
+  assert.equal(mapDshToolToZcode("subagent_fork"), "Agent");
+  const dshPayload = buildDshPayload("PreToolUse", { name: "write_file", arguments: { path: ".env" }, callId: "c1" }, { cwd: fakeProj });
+  assert.equal(dshPayload.tool_name, "Write");
+  assert.equal(dshPayload.raw_tool_name, "write_file");
+  assert.equal(dshPayload.tool_input.file_path, ".env");
+
+  const listeners = new Map();
+  const fakeCtx = {
+    on(ev, fn) {
+      listeners.set(ev, fn);
+    },
+  };
+  let mode = "deny";
+  const plugin = createDeepSeekCordisPlugin({
+    pluginName: "demo",
+    pluginRoot: scratch,
+    hooks: { SessionStart: ["s1"], PreToolUse: ["g1"], PostToolUse: ["p1"] },
+    runHook: (name) => {
+      if (name === "s1") return { hookSpecificOutput: { additionalContext: "DSH_SESSION" } };
+      if (name === "g1") {
+        if (mode === "deny") return { hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "DENY_IT" } };
+        if (mode === "ask") return { hookSpecificOutput: { permissionDecision: "ask", permissionDecisionReason: "ASK_IT" } };
+        return null;
+      }
+      if (name === "p1") return { hookSpecificOutput: { additionalContext: "DSH_POST" } };
+      return null;
+    },
+  });
+  assert.equal(plugin.name, "siltloop-demo");
+  plugin.apply(fakeCtx, { cwd: fakeProj });
+
+  const preFn = listeners.get("tools/pre-execute");
+  const postFn = listeners.get("tools/post-execute");
+  assert.deepEqual(await preFn({ name: "bash", arguments: { command: "rm -rf /" } }, async () => ({ kind: "allow" })), {
+    kind: "deny",
+    reason: "DENY_IT",
+  });
+  mode = "ask";
+  assert.deepEqual(await preFn({ name: "bash", arguments: { command: "npm i" } }, async () => ({ kind: "allow" })), {
+    kind: "ask",
+    reason: "ASK_IT",
+  });
+  mode = "allow";
+  assert.deepEqual(await preFn({ name: "read", arguments: { path: "README.md" } }, async () => ({ kind: "allow" })), {
+    kind: "allow",
+  });
+
+  const postRes = await postFn({ name: "read", arguments: { path: "README.md" } }, { content: [] }, async () => ({ kind: "accept" }));
+  assert.equal(postRes.kind, "accept");
+  assert.deepEqual(postRes.additionalContexts, ["DSH_SESSION", "DSH_POST"]);
+
+  // 4. checkContract：殘留無效 .dsh/hooks.json 回 WARN；缺 index.mjs 回 FAIL
+  mkdirSync(join(fakeProj, ".dsh"), { recursive: true });
+  writeFileSync(join(fakeProj, ".dsh", "hooks.json"), "{}\n");
+  const badDshPlug = join(scratch, "bad-dsh-plug");
+  mkdirSync(badDshPlug, { recursive: true });
+  const cDsh = deepseekAdapter.checkContract(
+    { homeDir: fakeHome, projectRoot: fakeProj, env: {} },
+    [{ id: "deepseek:project:plugin:memory-loop", kind: "plugin", scope: "project", name: "memory-loop", targetPath: badDshPlug }],
+  );
+  assert.ok(cDsh.some((c) => c.severity === "WARN" && c.message.includes(".dsh/hooks.json")));
+  assert.ok(cDsh.some((c) => c.severity === "FAIL" && c.message.includes("package.json")));
 });
