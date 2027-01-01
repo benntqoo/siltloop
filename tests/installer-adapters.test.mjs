@@ -12,6 +12,7 @@ import { codexAdapter } from "../src/adapters/codex.mjs";
 import { geminiCliAdapter } from "../src/adapters/gemini-cli.mjs";
 import { opencodeAdapter } from "../src/adapters/opencode.mjs";
 import { workbuddyAdapter } from "../src/adapters/workbuddy.mjs";
+import { checkZcodeMetadataBudget, reconcileZcodeMarketplace, zcodeAdapter } from "../src/adapters/zcode.mjs";
 import { hashDirectory } from "../src/core/hash.mjs";
 import { detectRunningHost } from "../src/core/host-detect.mjs";
 import { buildZcodePayload, mapAgyToolToZcode, translateOutput } from "../src/shims/antigravity-hook.mjs";
@@ -288,14 +289,14 @@ test("antigravity-hook shim（R9+R10）：正常轉譯＋子鉤子非零失敗�
   assert.match(rSlow.stderr, /\[antigravity-hook fail_open\].*reason=timeout/);
 });
 
-test("M1/M2 capabilities 契約斷言（adapter-skills-spec §2.1 & subagent-hook-support §4.3）：5 個 adapter 齊全、排除 gemini-desktop", () => {
+test("M1/M2/M3 capabilities 契約斷言（adapter-skills-spec §2.1 & subagent-hook-support §4.3）：6 個 adapter 齊全、排除 gemini-desktop", () => {
   const VALID_PRECEDENCE = new Set(["same", "agents_first", "native_first", "native_only"]);
   const VALID_SCOPE = new Set(["project", "user"]);
   const VALID_MODE = new Set(["junction", "copy"]);
   const VALID_HOOK_LOC = new Set(["plugin_root", "settings_json", "hooks_json", "js_plugin"]);
   const VALID_SUBAGENT_FMT = new Set(["markdown", "toml", "extension", "none"]);
 
-  assert.deepEqual([...ADAPTERS.keys()], ["antigravity", "codex", "opencode", "gemini-cli", "workbuddy"]);
+  assert.deepEqual([...ADAPTERS.keys()], ["antigravity", "codex", "opencode", "gemini-cli", "workbuddy", "zcode"]);
   assert.equal(ADAPTERS.has("gemini-desktop"), false, "D-SK2：消費版 Gemini Desktop 必須明確排除");
 
   for (const [id, adapter] of ADAPTERS) {
@@ -357,6 +358,39 @@ test("M1/M2 capabilities 契約斷言（adapter-skills-spec §2.1 & subagent-hoo
   assert.equal(workbuddyAdapter.capabilities.hookConfigLocation, "settings_json");
   assert.equal(workbuddyAdapter.capabilities.hookTrustGate, true);
   assert.equal(workbuddyAdapter.capabilities.subagentFormat, "markdown");
+
+  // M3：zcode 全欄核對（adapter-skills-spec §2.2 + subagent-hook-support §1/§2/§4.3）
+  assert.equal(zcodeAdapter.capabilities.plugins, true);
+  assert.deepEqual(zcodeAdapter.capabilities.hookEvents, [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Stop",
+  ]);
+  assert.equal(zcodeAdapter.capabilities.hookHandlerType, "command");
+  assert.equal(zcodeAdapter.capabilities.hookProtocol, "claude_snake_json");
+  assert.equal(zcodeAdapter.capabilities.hookConfigLocation, "hooks_json");
+  assert.equal(zcodeAdapter.capabilities.hookTrustGate, true);
+  assert.equal(zcodeAdapter.capabilities.subagentFormat, "markdown");
+  assert.equal(zcodeAdapter.capabilities.skills, true);
+  assert.equal(zcodeAdapter.capabilities.rulesUser, true);
+  assert.equal(zcodeAdapter.capabilities.rulesProject, true);
+  assert.equal(zcodeAdapter.capabilities.subagents, true);
+  assert.equal(zcodeAdapter.capabilities.commands, true);
+  assert.equal(zcodeAdapter.capabilities.mcp, true);
+  assert.equal(zcodeAdapter.capabilities.skillPrecedence, "user_first");
+  assert.equal(zcodeAdapter.capabilities.projectSkillsDir, ".agents/skills");
+  assert.equal(zcodeAdapter.capabilities.nativeProjectSkillsDir, ".zcode/skills");
+  assert.equal(zcodeAdapter.capabilities.userSkillsDir, "~/.agents/skills");
+  assert.equal(zcodeAdapter.capabilities.defaultSkillScope, "project");
+  assert.equal(zcodeAdapter.capabilities.nativeVsAgentsPrecedence, "native_first");
+  assert.equal(zcodeAdapter.capabilities.defaultSkillMode, "junction");
+  assert.equal(zcodeAdapter.capabilities.supportsJunction, "unverified");
+  assert.equal(zcodeAdapter.capabilities.maxSkillDepth, 1);
+  assert.equal(zcodeAdapter.capabilities.requiresProjectTrust, false);
 });
 
 test("M2 首批技能 Adapter（codex / opencode / gemini-cli / workbuddy）plan 與 detect 契約", () => {
@@ -524,4 +558,180 @@ test("M1 adapter 動態探測（detect / probeTrace）：cli_flag > env > defaul
   assert.equal(dCli.resolvedFrom, "cli_flag");
   assert.equal(dCli.configRoot, cliCfg);
   assert.ok(dCli.probeTrace.some((p) => p.source === "project_skills"));
+});
+
+test("M3 zcodeAdapter detect & plan：skills 共享 .agents/skills、subagents 同步並保留本機 model/thoughtLevel、支援 storage.dir", () => {
+  const scratch = tmp("inst-m3-zcode-plan-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  const customStorage = join(scratch, "custom-storage");
+  mkdirSync(join(fakeHome, ".zcode", "cli"), { recursive: true });
+  mkdirSync(fakeProj, { recursive: true });
+  writeFileSync(
+    join(fakeHome, ".zcode", "cli", "config.json"),
+    JSON.stringify({ storage: { dir: customStorage } }, null, 2),
+  );
+
+  // 1. detect 讀取 storage.dir 決定 user agentsDir；環境變數與旗標優先序正確
+  const det = zcodeAdapter.detect({ homeDir: fakeHome, env: {}, projectRoot: fakeProj });
+  assert.equal(det.installed, true);
+  assert.equal(det.resolvedFrom, "default_home");
+  assert.equal(det.agentsDir, join(customStorage, "agents"));
+  assert.equal(det.skillsDir, join(fakeHome, ".agents", "skills"));
+  assert.equal(det.projectSkillsDir, join(fakeProj, ".agents", "skills"));
+  assert.equal(det.projectAgentsDir, join(fakeProj, ".zcode", "agents"));
+
+  // host-detect 辨識 ZCode.exe
+  const zcHost = detectRunningHost("zcode", {
+    listProcesses: () => ({ ok: true, names: ["ZCode.exe"], method: "mock" }),
+  });
+  assert.equal(zcHost.running, true);
+  assert.deepEqual(zcHost.matchedProcesses, ["ZCode.exe"]);
+
+  // 2. plan（project scope）：2 skills（.agents/skills，預設 junction）+ 4 subagents（.zcode/agents/*.md，file copy）
+  const projActions = zcodeAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "project",
+    mode: "auto",
+    homeDir: fakeHome,
+    projectRoot: fakeProj,
+  });
+  assert.equal(projActions.length, 6);
+  const skills = projActions.filter((a) => a.kind === "skill");
+  const subagents = projActions.filter((a) => a.kind === "subagent");
+  assert.equal(skills.length, 2);
+  assert.equal(subagents.length, 4);
+  for (const sk of skills) {
+    assert.equal(sk.mode, "junction");
+    assert.equal(sk.targetPath, join(fakeProj, ".agents", "skills", sk.name));
+  }
+  for (const sub of subagents) {
+    assert.equal(sub.mode, "copy");
+    assert.equal(sub.targetType, "file");
+    assert.equal(sub.targetPath, join(fakeProj, ".zcode", "agents", `${sub.name}.md`));
+    assert.ok(sub.portableSha256);
+  }
+
+  // 3. 目標已有 subagent 且帶本機 model / thoughtLevel → plan 渲染結果必須保留兩欄
+  mkdirSync(join(fakeProj, ".zcode", "agents"), { recursive: true });
+  writeFileSync(
+    join(fakeProj, ".zcode", "agents", "implementer.md"),
+    '---\nname: "implementer"\ndescription: "old"\nmodel: "glm-4.7"\nthoughtLevel: high\n---\nold body\n',
+  );
+  const replanned = zcodeAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "project",
+    only: ["implementer"],
+    homeDir: fakeHome,
+    projectRoot: fakeProj,
+  });
+  assert.equal(replanned.length, 1);
+  assert.match(replanned[0].content, /model: "glm-4\.7"/);
+  assert.match(replanned[0].content, /thoughtLevel: high/);
+  assert.doesNotMatch(replanned[0].content, /old body/);
+});
+
+test("M3 zcodeAdapter metadataBudget 檢查：健康 PASS、>=85% 警戒 WARN、超限 WARN、字串/非正數 FAIL、壞 JSON FAIL", () => {
+  const scratch = tmp("inst-m3-zcode-budget-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  const cliDir = join(fakeHome, ".zcode", "cli");
+  const cfgPath = join(cliDir, "config.json");
+  mkdirSync(cliDir, { recursive: true });
+  mkdirSync(join(fakeProj, ".git"), { recursive: true });
+  mkdirSync(join(fakeProj, ".agents", "skills", "demo-skill"), { recursive: true });
+  writeFileSync(
+    join(fakeProj, ".agents", "skills", "demo-skill", "SKILL.md"),
+    "---\nname: demo-skill\ndescription: A concise demo skill for budget testing.\n---\nbody\n",
+  );
+
+  // 1. 預設正數預算（20000）→ PASS
+  writeFileSync(cfgPath, JSON.stringify({ skills: { metadataBudget: 20000 } }));
+  const rOk = checkZcodeMetadataBudget({ configJsonPath: cfgPath, homeDir: fakeHome, projectRoot: fakeProj });
+  assert.ok(rOk.checks.some((c) => c.subject === "zcode:metadataBudget" && c.severity === "PASS"));
+
+  // 2. 寫成字串 "20000" → FAIL（ZCode 用戶級設定校驗會失敗並回落 hooks/MCP）
+  writeFileSync(cfgPath, JSON.stringify({ skills: { metadataBudget: "20000" } }));
+  const rStr = checkZcodeMetadataBudget({ configJsonPath: cfgPath, homeDir: fakeHome, projectRoot: fakeProj });
+  assert.ok(rStr.checks.some((c) => c.subject === "zcode:metadataBudget" && c.severity === "FAIL" && c.message.includes("不可為字串")));
+
+  // 3. 寫成 <= 0 → FAIL
+  writeFileSync(cfgPath, JSON.stringify({ skills: { metadataBudget: 0 } }));
+  const rZero = checkZcodeMetadataBudget({ configJsonPath: cfgPath, homeDir: fakeHome, projectRoot: fakeProj });
+  assert.ok(rZero.checks.some((c) => c.subject === "zcode:metadataBudget" && c.severity === "FAIL"));
+
+  // 4. 超出上限（設極小預算 50）→ WARN（超限）
+  writeFileSync(cfgPath, JSON.stringify({ skills: { metadataBudget: 50 } }));
+  const rOver = checkZcodeMetadataBudget({ configJsonPath: cfgPath, homeDir: fakeHome, projectRoot: fakeProj });
+  assert.ok(rOver.checks.some((c) => c.subject === "zcode:metadataBudget" && c.severity === "WARN" && c.message.includes("已超出")));
+
+  // 5. 接近上限（85%–100%）→ WARN（警戒線）
+  // 估算此技能清單約 ~200-250 字符，依實際估算回推 90% 預算
+  const totalMatch = /估算用量 (\d+)/.exec(rOver.checks.find((c) => c.subject === "zcode:metadataBudget").message);
+  const actualTotal = Number(totalMatch[1]);
+  writeFileSync(cfgPath, JSON.stringify({ skills: { metadataBudget: Math.ceil(actualTotal / 0.9) } }));
+  const rWarn = checkZcodeMetadataBudget({ configJsonPath: cfgPath, homeDir: fakeHome, projectRoot: fakeProj });
+  assert.ok(rWarn.checks.some((c) => c.subject === "zcode:metadataBudget" && c.severity === "WARN" && c.message.includes("85%")));
+
+  // 6. 壞 JSON → FAIL
+  writeFileSync(cfgPath, "{ broken");
+  const rBad = checkZcodeMetadataBudget({ configJsonPath: cfgPath, homeDir: fakeHome, projectRoot: fakeProj });
+  assert.ok(rBad.checks.some((c) => c.subject === cfgPath && c.severity === "FAIL"));
+});
+
+test("M3 zcodeAdapter GUI marketplace 對帳（不碰 cache）：缺註冊表、缺插件、停用、路徑缺失、版本落差、全一致", () => {
+  const scratch = tmp("inst-m3-zcode-mkt-");
+  const cliDir = join(scratch, "cli");
+  const pluginsDir = join(cliDir, "plugins");
+  const cacheDir = join(pluginsDir, "cache");
+  mkdirSync(cacheDir, { recursive: true });
+  const sentinel = join(cacheDir, "sentinel.txt");
+  writeFileSync(sentinel, "do-not-touch-cache\n");
+  const cacheBefore = hashDirectory(cacheDir);
+
+  // 1. 尚無 installed_plugins.json → WARN
+  const rMissing = reconcileZcodeMarketplace({ cliDir, config: {}, repoRoot: REPO_ROOT });
+  assert.ok(rMissing.some((c) => c.subject === "zcode:marketplace" && c.severity === "WARN"));
+
+  // 2. 混合狀態：memory-loop 一致 PASS、project-guardrails 停用 WARN、skill-forge 版本落差 WARN
+  const instMl = join(scratch, "installed", "memory-loop");
+  const instPg = join(scratch, "installed", "project-guardrails");
+  const instSf = join(scratch, "installed", "skill-forge");
+  mkdirSync(instMl, { recursive: true });
+  mkdirSync(instPg, { recursive: true });
+  mkdirSync(instSf, { recursive: true });
+
+  const regPath = join(pluginsDir, "installed_plugins.json");
+  writeFileSync(
+    regPath,
+    JSON.stringify({
+      plugins: [
+        { id: "memory-loop@local", name: "memory-loop", version: "1.2.0", installPath: instMl },
+        { id: "project-guardrails@local", name: "project-guardrails", version: "1.1.15", installPath: instPg },
+        { id: "skill-forge@local", name: "skill-forge", version: "0.0.1", installPath: instSf },
+      ],
+    }),
+  );
+  const rMixed = reconcileZcodeMarketplace({
+    cliDir,
+    config: { plugins: { enabledPlugins: { "project-guardrails@local": false } } },
+    repoRoot: REPO_ROOT,
+  });
+  assert.ok(rMixed.some((c) => c.subject === "zcode:marketplace:memory-loop" && c.severity === "PASS"));
+  assert.ok(rMixed.some((c) => c.subject === "zcode:marketplace:project-guardrails" && c.severity === "WARN" && c.message.includes("停用")));
+  assert.ok(rMixed.some((c) => c.subject === "zcode:marketplace:skill-forge" && c.severity === "WARN" && c.message.includes("版本落差")));
+
+  // 3. 登記路徑不存在 → WARN
+  writeFileSync(
+    regPath,
+    JSON.stringify({
+      plugins: [{ id: "memory-loop@local", name: "memory-loop", version: "1.2.0", installPath: join(scratch, "gone") }],
+    }),
+  );
+  const rGone = reconcileZcodeMarketplace({ cliDir, config: {}, repoRoot: REPO_ROOT });
+  assert.ok(rGone.some((c) => c.subject === "zcode:marketplace:memory-loop" && c.severity === "WARN" && c.message.includes("路徑不存在")));
+  assert.ok(rGone.some((c) => c.subject === "zcode:marketplace:skill-forge" && c.severity === "WARN" && c.message.includes("未在")));
+
+  // 4. 全程絕對未碰 plugins/cache/
+  assert.equal(hashDirectory(cacheDir), cacheBefore, "GUI marketplace 對帳絕不可修改 plugins/cache/");
 });

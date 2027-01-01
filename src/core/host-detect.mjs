@@ -8,6 +8,7 @@ export const HOST_PROCESS_SIGNATURES = {
   opencode: [/\bopencode(?:\.exe)?\b/i],
   "gemini-cli": [], // Gemini CLI 跑在 node 進程下；Gemini.exe 是 D-SK2 排除的消費版桌面 App，避免假陽性回 unknown
   workbuddy: [/\bworkbuddy(?:\.exe)?\b/i],
+  zcode: [/\bzcode(?:\.exe)?\b/i],
 };
 
 /** 判斷錯誤是否屬於 Windows／POSIX 檔案占用鎖定錯誤（EPERM / EBUSY）。 */

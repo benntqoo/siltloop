@@ -1,8 +1,9 @@
 // src/core/doctor.mjs — 跨 harness 診斷（D0 路徑與宿主進程先行、D1–D6、D7 技能結構／遮蔽／信任守衛）。唯讀。
-import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { portableAgent } from "./agent-def.mjs";
 import { isLink, resolveInsideBase, resolveLinkTarget } from "./fs-ops.mjs";
-import { hashDirectory } from "./hash.mjs";
+import { hashDirectory, hashFileMap } from "./hash.mjs";
 import { detectRunningHost } from "./host-detect.mjs";
 import { LEGACY_LOCK_HINT, LEGACY_RESIDUAL_HINT, findLegacyLockfiles, readLockfile } from "./lockfile.mjs";
 import { resolveSkillTargetDir } from "./planner.mjs";
@@ -162,7 +163,8 @@ export function runDoctor({
   for (const e of entries) {
     // R3：檢查鎖檔內 ownedFiles 是否有越界路徑
     if (e.mode === "copy" && Array.isArray(e.ownedFiles)) {
-      const bad = e.ownedFiles.filter((rel) => !resolveInsideBase(e.targetPath, rel));
+      const baseForOwned = e.targetType === "file" ? dirname(e.targetPath) : e.targetPath;
+      const bad = e.ownedFiles.filter((rel) => !resolveInsideBase(baseForOwned, rel));
       if (bad.length > 0) {
         push("D1", "FAIL", e.id, `鎖檔含越界 ownedFiles 路徑：${bad.join(", ")}`);
       }
@@ -191,6 +193,34 @@ export function runDoctor({
           fixSuggestions.push(`siltloop update --harness ${e.harness} --only ${e.name}`);
         } else {
           push("D4", "PASS", e.id, `目錄連結健康 → ${resolved}`);
+        }
+      }
+    } else if (e.targetType === "file") {
+      if (!existsSync(e.targetPath) || isLink(e.targetPath)) {
+        push("D3", "FAIL", e.id, `安裝目標檔案不存在或為連結：${e.targetPath}（可執行 update 修復）`);
+        fixSuggestions.push(`siltloop update --harness ${e.harness} --only ${e.name}`);
+      } else {
+        const raw = readFileSync(e.targetPath, "utf-8");
+        const name = basename(e.targetPath);
+        const actual = e.portableSha256
+          ? hashFileMap({ [name]: portableAgent(raw) })
+          : hashFileMap({ [name]: raw });
+        const expected = e.portableSha256 ?? e.renderedSha256;
+        if (actual !== expected) {
+          push(
+            "D3",
+            "FAIL",
+            e.id,
+            `安裝態已漂移或被改動：${e.targetPath}（可執行 siltloop update --harness ${e.harness} 修復）`,
+          );
+          fixSuggestions.push(`siltloop update --harness ${e.harness} --only ${e.name}`);
+        } else {
+          push(
+            "D3",
+            "PASS",
+            e.id,
+            e.portableSha256 ? "安裝態可移植雜湊一致（忽略本機 model/thoughtLevel）" : "安裝態檔案雜湊一致",
+          );
         }
       }
     } else {

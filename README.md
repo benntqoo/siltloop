@@ -37,6 +37,7 @@ If you previously installed components using `zcode-plugin`'s `scripts/harness.m
 ## Supported Harnesses
 
 - **`antigravity`** (full bundle): 3 plugins (`memory-loop`, `project-guardrails`, `skill-forge`), 2 skills (`cross-review`, `doc-protocol`), and 4 subagents (`implementer`, `researcher`, `spec-reviewer`, `standards-reviewer`).
+- **`zcode`** (skills + subagents + doctor reconciliation): syncs 2 skills (`cross-review`, `doc-protocol`) to shared `.agents/skills/` / `~/.agents/skills/` and 4 subagents (`implementer`, `researcher`, `spec-reviewer`, `standards-reviewer`) to `.zcode/agents/` / `~/.zcode/agents/` (preserving local `model` / `thoughtLevel` overrides); `doctor` validates `skills.metadataBudget` and reconciles GUI marketplace plugins read-only without touching plugin cache.
 - **`codex`**, **`opencode`**, **`gemini-cli`** (skills layer): share `<projectRoot>/.agents/skills/` (project scope, primary) and `~/.agents/skills/` (user scope, auxiliary) with default directory junction (`--mode copy` fallback supported). Reference-counted in `.agents/.siltloop-lock.json` so multiple harnesses share one skill target without conflicts.
 - **`workbuddy`** (skills layer): installs to native `.workbuddy/skills/` / `~/.workbuddy/skills/` with default `mode: "copy"`.
 

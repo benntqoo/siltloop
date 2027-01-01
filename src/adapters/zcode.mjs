@@ -1,0 +1,528 @@
+// src/adapters/zcode.mjs — ZCode Adapter（M3：skills/subagents 同步、metadataBudget 檢查、GUI marketplace 對帳不碰 cache、capabilities 全欄）。
+// 依據 docs/spec/adapter-skills-spec.md §2 & §3.2、docs/research/subagent-hook-support.md §1/§2/§4.3。
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { collectSkills, DEFAULT_BUDGET } from "../../plugins/skill-forge/scripts/skill-budget.mjs";
+import { compareAgentDefinition, mergeLocalAgentSettings, portableAgent } from "../core/agent-def.mjs";
+import { isLink } from "../core/fs-ops.mjs";
+import { hashFileMap } from "../core/hash.mjs";
+import { planSkillAction, resolveSkillTargetDir } from "../core/planner.mjs";
+import { STANDARD_SKILLS } from "./skills-adapter.mjs";
+
+const SUBAGENT_NAMES = ["implementer", "researcher", "spec-reviewer", "standards-reviewer"];
+const MARKETPLACE_PLUGINS = ["memory-loop", "project-guardrails", "skill-forge"];
+const BUDGET_WARN_RATIO = 0.85;
+
+function readJsonSafe(filePath) {
+  if (!existsSync(filePath)) return { exists: false, data: null, error: null };
+  try {
+    const data = JSON.parse(readFileSync(filePath, "utf-8"));
+    return { exists: true, data, error: null };
+  } catch (err) {
+    return { exists: true, data: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function expandHome(rawPath, homeDir) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return null;
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return homeDir;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return join(homeDir, ...trimmed.slice(2).split(/[\\/]/));
+  }
+  return resolve(trimmed);
+}
+
+/**
+ * 檢查 ZCode 用戶級 config.json 的 skills.metadataBudget 合法性與 skill 清單估算用量。
+ * 嚴格唯讀，不修改 config.json 或插件 cache。
+ */
+export function checkZcodeMetadataBudget({
+  configJsonPath,
+  homeDir = homedir(),
+  projectRoot = process.cwd(),
+  appDir = "",
+}) {
+  const checks = [];
+  let effectiveBudget = DEFAULT_BUDGET;
+  let configObj = null;
+
+  const loadedCfg = readJsonSafe(configJsonPath);
+  if (loadedCfg.exists) {
+    if (loadedCfg.error) {
+      checks.push({
+        severity: "FAIL",
+        subject: configJsonPath,
+        message: `ZCode config.json 解析失敗：${loadedCfg.error}`,
+      });
+      return { checks, config: null };
+    }
+    if (!loadedCfg.data || typeof loadedCfg.data !== "object" || Array.isArray(loadedCfg.data)) {
+      checks.push({
+        severity: "FAIL",
+        subject: configJsonPath,
+        message: "ZCode config.json 頂層必須是 JSON 物件",
+      });
+      return { checks, config: null };
+    }
+    configObj = loadedCfg.data;
+    checks.push({
+      severity: "PASS",
+      subject: configJsonPath,
+      message: "ZCode config.json JSON 合法",
+    });
+
+    const rawBudget = configObj?.skills?.metadataBudget;
+    if (rawBudget !== undefined) {
+      if (typeof rawBudget !== "number" || !Number.isFinite(rawBudget) || rawBudget <= 0) {
+        checks.push({
+          severity: "FAIL",
+          subject: "zcode:metadataBudget",
+          message: `skills.metadataBudget 必須為正數（不可為字串或非正數；寫成字串會使 ZCode 用戶級設定校驗失敗、hooks 與 MCP 回落預設值），目前值：${JSON.stringify(rawBudget)}`,
+        });
+        return { checks, config: configObj };
+      }
+      effectiveBudget = rawBudget;
+    }
+  }
+
+  const usage = collectSkills({ home: homeDir, root: projectRoot ?? process.cwd(), appDir });
+  const total = usage.total;
+  const ratio = effectiveBudget > 0 ? total / effectiveBudget : 0;
+  const pct = Math.round(ratio * 100);
+
+  if (total > effectiveBudget) {
+    checks.push({
+      severity: "WARN",
+      subject: "zcode:metadataBudget",
+      message: `skill 清單估算用量 ${total} / ${effectiveBudget} 字符（${pct}%）已超出 skills.metadataBudget 上限，整份清單將降級為僅含名稱；請停用閒置技能或於 ~/.zcode/cli/config.json 調高正數 skills.metadataBudget`,
+    });
+  } else if (ratio >= BUDGET_WARN_RATIO) {
+    checks.push({
+      severity: "WARN",
+      subject: "zcode:metadataBudget",
+      message: `skill 清單估算用量 ${total} / ${effectiveBudget} 字符（${pct}%）已達 85% 警戒線，接近 skills.metadataBudget 上限`,
+    });
+  } else {
+    checks.push({
+      severity: "PASS",
+      subject: "zcode:metadataBudget",
+      message: `skills.metadataBudget 用量健康（估算 ${total} / ${effectiveBudget} 字符，${pct}%；共 ${usage.certain.count} 條可確定技能）`,
+    });
+  }
+
+  return { checks, config: configObj };
+}
+
+/**
+ * 唯讀對帳 ZCode GUI marketplace 插件狀態（installed_plugins.json 與 config.json 的 enabledPlugins）。
+ * 嚴守「不碰 cache」原則：僅讀取註冊表與 manifest 欄位，絕不寫入或修改 plugins/cache/。
+ */
+export function reconcileZcodeMarketplace({ cliDir, config = null, repoRoot = null }) {
+  const checks = [];
+  const regPath = join(cliDir, "plugins", "installed_plugins.json");
+  const loadedReg = readJsonSafe(regPath);
+
+  if (!loadedReg.exists) {
+    checks.push({
+      severity: "WARN",
+      subject: "zcode:marketplace",
+      message: `未找到 ZCode GUI marketplace 註冊表（${regPath}）；${MARKETPLACE_PLUGINS.join(" / ")} 請透過 ZCode GUI 市場安裝（siltloop 不碰插件 cache）`,
+    });
+    return checks;
+  }
+
+  if (loadedReg.error || !loadedReg.data || !Array.isArray(loadedReg.data.plugins)) {
+    checks.push({
+      severity: "FAIL",
+      subject: regPath,
+      message: `ZCode installed_plugins.json 解析失敗或缺少 plugins 陣列${loadedReg.error ? `：${loadedReg.error}` : ""}`,
+    });
+    return checks;
+  }
+
+  const enabledPlugins = config?.plugins?.enabledPlugins ?? {};
+  const rows = loadedReg.data.plugins;
+
+  for (const pluginName of MARKETPLACE_PLUGINS) {
+    const subject = `zcode:marketplace:${pluginName}`;
+    let repoVersion = null;
+    if (repoRoot) {
+      const repoManifest = readJsonSafe(join(repoRoot, "plugins", pluginName, ".zcode-plugin", "plugin.json"));
+      if (repoManifest.exists && repoManifest.data?.version) {
+        repoVersion = String(repoManifest.data.version);
+      }
+    }
+
+    const row = rows.find((r) => r && r.name === pluginName);
+    if (!row) {
+      checks.push({
+        severity: "WARN",
+        subject,
+        message: `未在 ZCode GUI marketplace 註冊表找到 ${pluginName}（請在 ZCode GUI 市場安裝，siltloop 不碰 cache）`,
+      });
+      continue;
+    }
+
+    if (row.id && enabledPlugins[row.id] === false) {
+      checks.push({
+        severity: "WARN",
+        subject,
+        message: `GUI marketplace 插件 ${pluginName}（${row.id}）已安裝但在 config.json 中停用`,
+      });
+      continue;
+    }
+
+    if (!row.installPath || !existsSync(row.installPath)) {
+      checks.push({
+        severity: "WARN",
+        subject,
+        message: `GUI marketplace 插件 ${pluginName} 登記路徑不存在（${row.installPath ?? "未填"}），請於 ZCode GUI 重新安裝（siltloop 不碰 cache）`,
+      });
+      continue;
+    }
+
+    let installedVer = row.version ? String(row.version) : null;
+    if (!installedVer) {
+      const instManifest = readJsonSafe(join(row.installPath, ".zcode-plugin", "plugin.json"));
+      if (instManifest.exists && instManifest.data?.version) {
+        installedVer = String(instManifest.data.version);
+      }
+    }
+
+    if (repoVersion && installedVer && installedVer !== repoVersion) {
+      checks.push({
+        severity: "WARN",
+        subject,
+        message: `GUI marketplace 插件 ${pluginName} 版本落差（已裝 ${installedVer} vs 倉內 ${repoVersion}），請於 ZCode GUI 市場更新（siltloop 不碰 cache）`,
+      });
+      continue;
+    }
+
+    checks.push({
+      severity: "PASS",
+      subject,
+      message: `GUI marketplace 對帳一致（${pluginName}${installedVer ? `@${installedVer}` : ""}，已啟用，未動 cache）`,
+    });
+  }
+
+  return checks;
+}
+
+export const zcodeAdapter = {
+  id: "zcode",
+  displayName: "ZCode",
+  tier: "tier1",
+  knownComponents: [...STANDARD_SKILLS.map((s) => s.name), ...SUBAGENT_NAMES],
+  capabilities: {
+    plugins: true,
+    hookEvents: [
+      "SessionStart",
+      "UserPromptSubmit",
+      "PreToolUse",
+      "PermissionRequest",
+      "PostToolUse",
+      "PostToolUseFailure",
+      "Stop",
+    ],
+    hookHandlerType: "command",
+    hookProtocol: "claude_snake_json",
+    // docs/research/subagent-hook-support.md §4.3
+    hookConfigLocation: "hooks_json",
+    hookTrustGate: true,
+    subagentFormat: "markdown",
+    skills: true,
+    rulesUser: true,
+    rulesProject: true,
+    subagents: true,
+    commands: true,
+    mcp: true,
+    skillPrecedence: "user_first",
+    // docs/spec/adapter-skills-spec.md §2.1 & §2.2
+    projectSkillsDir: ".agents/skills",
+    nativeProjectSkillsDir: ".zcode/skills",
+    userSkillsDir: "~/.agents/skills",
+    defaultSkillScope: "project",
+    nativeVsAgentsPrecedence: "native_first",
+    defaultSkillMode: "junction",
+    supportsJunction: "unverified",
+    maxSkillDepth: 1,
+    requiresProjectTrust: false,
+  },
+
+  detect({ homeDir = homedir(), homeExplicit = false, configRoot = null, env = process.env, projectRoot = null } = {}) {
+    const probeTrace = [];
+    let selectedRoot = null;
+    let resolvedFrom = null;
+
+    // 優先序：1. --config-root > 2. 顯式 --home > 3. 環境變數（僅存在時採用）> 4. 預設家目錄 > 5. default_home_missing
+    if (configRoot) {
+      const p = resolve(configRoot);
+      const exists = existsSync(p);
+      probeTrace.push({ source: "cli_flag", path: p, exists, selected: true });
+      selectedRoot = p;
+      resolvedFrom = "cli_flag";
+    }
+
+    const defaultConfig = join(homeDir, ".zcode");
+    const defaultExists = existsSync(defaultConfig);
+
+    if (!selectedRoot && homeExplicit) {
+      probeTrace.push({ source: "cli_home", path: defaultConfig, exists: defaultExists, selected: true });
+      selectedRoot = defaultConfig;
+      resolvedFrom = "cli_home";
+    }
+
+    for (const key of ["ZCODE_HOME", "ZCODE_CONFIG_DIR"]) {
+      const val = env?.[key];
+      if (!val) continue;
+      const p = resolve(val);
+      const exists = existsSync(p);
+      const selected = !selectedRoot && exists;
+      probeTrace.push({
+        source: "env",
+        key,
+        path: p,
+        exists,
+        selected,
+        ...(!exists ? { note: "env path does not exist, falling back to default_home" } : {}),
+      });
+      if (selected) {
+        selectedRoot = p;
+        resolvedFrom = "env";
+      }
+      break;
+    }
+
+    if (!homeExplicit) {
+      const selectDefault = !selectedRoot && defaultExists;
+      probeTrace.push({ source: "default_home", path: defaultConfig, exists: defaultExists, selected: selectDefault });
+      if (selectDefault) {
+        selectedRoot = defaultConfig;
+        resolvedFrom = "default_home";
+      }
+    }
+
+    if (!selectedRoot) {
+      selectedRoot = defaultConfig;
+      resolvedFrom = "default_home_missing";
+    }
+
+    const cliDir = join(selectedRoot, "cli");
+    const configJson = join(cliDir, "config.json");
+    const cfgLoaded = readJsonSafe(configJson);
+    const configuredStorageDir =
+      cfgLoaded.exists && cfgLoaded.data && typeof cfgLoaded.data?.storage?.dir === "string"
+        ? expandHome(cfgLoaded.data.storage.dir, homeDir)
+        : null;
+    const agentsBase = configuredStorageDir ?? selectedRoot;
+    const agentsDir = join(agentsBase, "agents");
+
+    const userSkillsPath = resolveSkillTargetDir({
+      capabilities: this.capabilities,
+      scope: "user",
+      homeDir,
+      configRoot: null,
+      projectRoot: projectRoot ?? process.cwd(),
+    });
+    const projectSkillsPath = projectRoot
+      ? resolveSkillTargetDir({
+          capabilities: this.capabilities,
+          scope: "project",
+          homeDir,
+          configRoot: null,
+          projectRoot,
+        })
+      : null;
+
+    if (userSkillsPath) {
+      probeTrace.push({
+        source: "user_skills",
+        path: userSkillsPath,
+        exists: existsSync(userSkillsPath),
+        selected: false,
+      });
+    }
+    if (projectSkillsPath) {
+      probeTrace.push({
+        source: "project_skills",
+        path: projectSkillsPath,
+        exists: existsSync(projectSkillsPath),
+        selected: false,
+      });
+    }
+    probeTrace.push({
+      source: "user_agents",
+      path: agentsDir,
+      exists: existsSync(agentsDir),
+      selected: false,
+    });
+
+    const installed = existsSync(selectedRoot);
+    return {
+      id: "zcode",
+      installed,
+      configRoot: selectedRoot,
+      resolvedFrom,
+      cliDir,
+      pluginsDir: join(cliDir, "plugins"),
+      installedPluginsJson: join(cliDir, "plugins", "installed_plugins.json"),
+      skillsDir: userSkillsPath,
+      nativeSkillsDir: join(selectedRoot, "skills"),
+      agentsDir,
+      configJson,
+      ...(projectSkillsPath ? { projectSkillsDir: projectSkillsPath } : {}),
+      ...(projectRoot ? { projectAgentsDir: join(projectRoot, ".zcode", "agents") } : {}),
+      probeTrace,
+    };
+  },
+
+  plan({
+    repoRoot,
+    scope = "project",
+    mode = "auto",
+    only = null,
+    exclude = null,
+    homeDir = homedir(),
+    homeExplicit = false,
+    configRoot = null,
+    env = process.env,
+    projectRoot = process.cwd(),
+  }) {
+    const detected = this.detect({ homeDir, homeExplicit, configRoot, env, projectRoot });
+    const onlySet = only && only.length ? new Set(only) : null;
+    const excludeSet = exclude && exclude.length ? new Set(exclude) : null;
+    const keep = (name) => (!onlySet || onlySet.has(name)) && (!excludeSet || !excludeSet.has(name));
+
+    const actions = [];
+
+    // 1. Skills 同步（共享 .agents/skills 與 ~/.agents/skills，遵守 D-SK1 / D-SK4 / D-SK5）
+    for (const s of STANDARD_SKILLS) {
+      if (!keep(s.name)) continue;
+      const act = planSkillAction({
+        adapter: this,
+        scope,
+        mode,
+        name: s.name,
+        version: s.version,
+        sourceDir: join(repoRoot, "skills", s.name),
+        homeDir,
+        configRoot: null,
+        projectRoot,
+        degraded: [],
+      });
+      if (act) actions.push(act);
+    }
+
+    // 2. Subagents 同步（~/.zcode/agents/<name>.md 或 <projectRoot>/.zcode/agents/<name>.md；保留本機 model/thoughtLevel 覆寫）
+    const agentsDir = scope === "project" ? join(projectRoot, ".zcode", "agents") : detected.agentsDir;
+    for (const subName of SUBAGENT_NAMES) {
+      if (!keep(subName)) continue;
+      const srcPath = join(repoRoot, "subagents", `${subName}.md`);
+      const rawSrc = readFileSync(srcPath, "utf-8");
+      const targetPath = join(agentsDir, `${subName}.md`);
+      const existing = existsSync(targetPath) && !isLink(targetPath) ? readFileSync(targetPath, "utf-8") : null;
+      const { merged } = mergeLocalAgentSettings(rawSrc, existing);
+      const fileName = `${subName}.md`;
+
+      actions.push({
+        harness: "zcode",
+        scope,
+        kind: "subagent",
+        name: subName,
+        version: "1.0.0",
+        mode: "copy",
+        targetType: "file",
+        targetPath,
+        sourceSha256: hashFileMap({ [fileName]: rawSrc }),
+        renderedSha256: hashFileMap({ [fileName]: merged }),
+        portableSha256: hashFileMap({ [fileName]: portableAgent(merged) }),
+        content: merged,
+        degraded: [],
+      });
+    }
+
+    return actions;
+  },
+
+  checkContract(
+    { repoRoot = null, homeDir = homedir(), homeExplicit = false, configRoot = null, env = process.env, projectRoot = process.cwd() } = {},
+    entries = [],
+  ) {
+    const det = this.detect({ homeDir, homeExplicit, configRoot, env, projectRoot });
+    const checks = [];
+
+    // 1. config.json 合法性與 skills.metadataBudget 檢查
+    const budgetRes = checkZcodeMetadataBudget({
+      configJsonPath: det.configJson,
+      homeDir,
+      projectRoot,
+    });
+    checks.push(...budgetRes.checks);
+
+    // 2. GUI marketplace 對帳（唯讀，不碰 cache）
+    checks.push(
+      ...reconcileZcodeMarketplace({
+        cliDir: det.cliDir,
+        config: budgetRes.config,
+        repoRoot,
+      }),
+    );
+
+    // 3. 已安裝條目契約檢查（skills 與 subagents）
+    for (const e of entries) {
+      if (e.kind === "skill") {
+        if (existsSync(join(e.targetPath, "SKILL.md"))) {
+          checks.push({
+            severity: "PASS",
+            subject: e.id,
+            message: `ZCode 技能契約合規（${e.mode}）`,
+          });
+        }
+        continue;
+      }
+
+      if (e.kind === "subagent") {
+        if (!existsSync(e.targetPath) || isLink(e.targetPath)) {
+          checks.push({
+            severity: "FAIL",
+            subject: e.id,
+            message: `ZCode 子智能體檔案缺失或為符號連結：${e.targetPath}`,
+          });
+          continue;
+        }
+        const destText = readFileSync(e.targetPath, "utf-8");
+        if (repoRoot) {
+          const srcPath = join(repoRoot, "subagents", `${e.name}.md`);
+          if (existsSync(srcPath)) {
+            const srcText = readFileSync(srcPath, "utf-8");
+            const cmp = compareAgentDefinition(srcText, destText);
+            if (cmp.equal) {
+              const overrideNote = cmp.override.length ? `（保留本機設定：${cmp.override.join(", ")}）` : "";
+              checks.push({
+                severity: "PASS",
+                subject: e.id,
+                message: `ZCode 子智能體定義合規${overrideNote}`,
+              });
+            } else {
+              checks.push({
+                severity: "FAIL",
+                subject: e.id,
+                message: `ZCode 子智能體與分發源分叉：${cmp.diffs.join("；")}`,
+              });
+            }
+            continue;
+          }
+        }
+        checks.push({
+          severity: "PASS",
+          subject: e.id,
+          message: "ZCode 子智能體檔案存在",
+        });
+      }
+    }
+
+    return checks;
+  },
+};

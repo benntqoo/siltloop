@@ -22,6 +22,30 @@ export function portableAgent(text) {
   return splitAgent(text).portable;
 }
 
+/** 同步分發源至已存在的安裝態時，保留安裝態前言裡的 model / thoughtLevel 本機覆寫。 */
+export function mergeLocalAgentSettings(srcText, existingDestText) {
+  if (!existingDestText) return { merged: srcText, preservedOverrides: [] };
+  const { local } = splitAgent(existingDestText);
+  if (local.length === 0) return { merged: srcText, preservedOverrides: [] };
+
+  const src = String(srcText);
+  const eol = src.includes("\r\n") ? "\r\n" : "\n";
+  const m = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n[\s\S]*)$/.exec(src);
+  if (!m) return { merged: src, preservedOverrides: [] };
+
+  const fmLines = m[1]
+    .split(/\r?\n/)
+    .filter((line) => !LOCAL_KEYS.some((k) => line.startsWith(k + ":")));
+  for (const [key, value] of local) {
+    fmLines.push(`${key}:${value}`);
+  }
+  const merged = `---${eol}${fmLines.join(eol)}${eol}---${m[2]}`;
+  return {
+    merged,
+    preservedOverrides: local.map(([key, value]) => `${key}:${value.trim()}`),
+  };
+}
+
 /** 比較一份子智能體定義的分發源與安裝態。equal 為真時 override 列出安裝態裡被忽略的本機設定。 */
 export function compareAgentDefinition(src, dest) {
   const a = portableAgent(src);

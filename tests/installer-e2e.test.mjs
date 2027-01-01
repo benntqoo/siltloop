@@ -1036,3 +1036,137 @@ test("M2 多 Harness 專案級共享安裝（antigravity+codex+opencode+gemini-c
   assert.equal(existsSync(wbCross), false);
   assert.equal(existsSync(wbDoc), false);
 });
+
+test("M3 ZCode 全鏈沙箱：skills 共享 .agents/skills、subagents 保留 model/thoughtLevel、竄改修復、metadataBudget＋marketplace 對帳不碰 cache、owned-only 卸載", () => {
+  const fakeRepo = makeTempRepoCopy();
+  const scratch = tmp("inst-e2e-m3-zcode-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  const lockPath = join(fakeProj, ".agents", ".siltloop-lock.json");
+
+  const zcodeCliDir = join(fakeHome, ".zcode", "cli");
+  const zcodeCacheDir = join(zcodeCliDir, "plugins", "cache");
+  mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+  mkdirSync(zcodeCacheDir, { recursive: true });
+  mkdirSync(join(fakeProj, ".git"), { recursive: true });
+  writeFileSync(join(zcodeCacheDir, "keep-cache.txt"), "cache-immutable\n");
+
+  // 建立合法 ZCode config.json（正數 metadataBudget）與 GUI marketplace 註冊表
+  writeFileSync(join(zcodeCliDir, "config.json"), JSON.stringify({ skills: { metadataBudget: 20000 } }, null, 2));
+  const instBase = join(scratch, "gui-installed");
+  for (const p of ["memory-loop", "project-guardrails", "skill-forge"]) {
+    mkdirSync(join(instBase, p), { recursive: true });
+  }
+  writeFileSync(
+    join(zcodeCliDir, "plugins", "installed_plugins.json"),
+    JSON.stringify({
+      plugins: [
+        { id: "memory-loop@local", name: "memory-loop", version: "1.2.0", installPath: join(instBase, "memory-loop") },
+        { id: "project-guardrails@local", name: "project-guardrails", version: "1.1.15", installPath: join(instBase, "project-guardrails") },
+        { id: "skill-forge@local", name: "skill-forge", version: "1.2.3", installPath: join(instBase, "skill-forge") },
+      ],
+    }),
+  );
+
+  // 1. 專案級同時安裝 antigravity + zcode：共享 .agents/skills/*，zcode 另裝 4 個 .zcode/agents/*.md
+  const inst = runCliInCopy(
+    ["install", "--harness", "antigravity,zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(inst.exitCode, 0, JSON.stringify(inst.payload));
+  const sharedCross = join(fakeProj, ".agents", "skills", "cross-review");
+  const sharedDoc = join(fakeProj, ".agents", "skills", "doc-protocol");
+  LINKS.push(sharedCross, sharedDoc);
+  assert.equal(isLink(sharedCross), true);
+  assert.equal(isLink(sharedDoc), true);
+
+  const implPath = join(fakeProj, ".zcode", "agents", "implementer.md");
+  const customAgentPath = join(fakeProj, ".zcode", "agents", "my-custom.md");
+  assert.equal(existsSync(implPath), true);
+  writeFileSync(customAgentPath, "---\nname: my-custom\ndescription: user agent\n---\ncustom\n");
+
+  // 2. doctor 針對 zcode 全綠（D3 + D5 metadataBudget PASS + marketplace 3 插件全 PASS + subagents PASS）
+  const docInit = runCliInCopy(
+    ["doctor", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(docInit.exitCode, 0, JSON.stringify(docInit.payload));
+  assert.equal(docInit.payload.hardFails, 0);
+  assert.ok(docInit.payload.checks.some((c) => c.code === "D5" && c.subject === "zcode:metadataBudget" && c.severity === "PASS"));
+  assert.ok(docInit.payload.checks.some((c) => c.code === "D5" && c.subject === "zcode:marketplace:memory-loop" && c.severity === "PASS"));
+
+  // 3. 模擬 ZCode 設定頁在 implementer.md 加入本機 model / thoughtLevel → diff in-sync、update unchanged、doctor PASS 且列出保留設定
+  const origImpl = readFileSync(implPath, "utf-8");
+  writeFileSync(implPath, origImpl.replace("injectAgentsMd: true\n", 'injectAgentsMd: true\nmodel: "glm-4.7"\nthoughtLevel: high\n'));
+
+  const diffLocal = runCliInCopy(
+    ["diff", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(diffLocal.exitCode, 0);
+  assert.equal(diffLocal.payload.diffs.find((d) => d.id === "zcode:project:subagent:implementer").state, "in-sync");
+
+  const updLocal = runCliInCopy(
+    ["update", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(updLocal.exitCode, 0);
+  assert.equal(updLocal.payload.results.find((r) => r.id === "zcode:project:subagent:implementer").status, "unchanged");
+
+  const docLocal = runCliInCopy(
+    ["doctor", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(docLocal.exitCode, 0, JSON.stringify(docLocal.payload));
+  assert.ok(
+    docLocal.payload.checks.some(
+      (c) => c.code === "D5" && c.subject === "zcode:project:subagent:implementer" && c.severity === "PASS" && c.message.includes("glm-4.7"),
+    ),
+  );
+
+  // 4. 竄改 implementer.md 正文（仍帶 model/thoughtLevel）→ doctor D3/D5 FAIL → plain update 修復正文並續留 model/thoughtLevel
+  writeFileSync(implPath, readFileSync(implPath, "utf-8") + "\n# TAMPERED\n");
+  const docTampered = runCliInCopy(
+    ["doctor", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(docTampered.exitCode, 1);
+  assert.ok(docTampered.payload.checks.some((c) => c.code === "D3" && c.subject === "zcode:project:subagent:implementer" && c.severity === "FAIL"));
+
+  const updRepair = runCliInCopy(
+    ["update", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(updRepair.exitCode, 0);
+  const repairedImpl = readFileSync(implPath, "utf-8");
+  assert.doesNotMatch(repairedImpl, /# TAMPERED/);
+  assert.match(repairedImpl, /model: "glm-4\.7"/, "修復時必須保留本機 model 設定");
+  assert.match(repairedImpl, /thoughtLevel: high/, "修復時必須保留本機 thoughtLevel 設定");
+  assert.equal(
+    runCliInCopy(["doctor", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath], fakeRepo)
+      .exitCode,
+    0,
+  );
+
+  // 5. 原生 .zcode/skills/cross-review 存在時 → doctor D7 輸出 native_first 遮蔽 WARN
+  mkdirSync(join(fakeProj, ".zcode", "skills", "cross-review"), { recursive: true });
+  writeFileSync(join(fakeProj, ".zcode", "skills", "cross-review", "SKILL.md"), "---\nname: cross-review\ndescription: native\n---\n");
+  const docShadow = runCliInCopy(
+    ["doctor", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(docShadow.exitCode, 0);
+  assert.ok(docShadow.payload.checks.some((c) => c.code === "D7" && c.severity === "WARN" && c.message.includes("遮蔽")));
+
+  // 6. 卸載 zcode：共享 .agents/skills/* 因 antigravity 引用而保留；4 個 subagent 移除；使用者自訂代理與 plugins/cache 完好
+  const unZc = runCliInCopy(
+    ["uninstall", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(unZc.exitCode, 0);
+  assert.equal(isLink(sharedCross), true, "antigravity 仍持有引用，不可刪除共享技能連結");
+  assert.equal(isLink(sharedDoc), true);
+  assert.equal(existsSync(implPath), false);
+  assert.equal(existsSync(customAgentPath), true, "owned-only 卸載不可刪除使用者自訂代理");
+  assert.equal(readFileSync(join(zcodeCacheDir, "keep-cache.txt"), "utf-8"), "cache-immutable\n", "全程絕不可動 plugins/cache/");
+});

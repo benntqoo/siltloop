@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { compareAgentDefinition, portableAgent } from "../src/core/agent-def.mjs";
+import { compareAgentDefinition, mergeLocalAgentSettings, portableAgent } from "../src/core/agent-def.mjs";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const DIR = join(ROOT, "subagents");
@@ -131,4 +131,15 @@ test("没有前言的文件按整篇比较，只忽略末尾空白", () => {
   assert.equal(portableAgent("正文\n\n\n"), "正文\n");
   assert.equal(compareAgentDefinition("正文", "正文\n\n").equal, true);
   assert.equal(compareAgentDefinition("正文", "别的\n").equal, false);
+});
+
+test("mergeLocalAgentSettings：同步分发源时保留安装态 model 与 thoughtLevel，且可移植内容与分发源一致", () => {
+  const existing = SRC.replace("color: blue\n", 'color: blue\nmodel: "provider/model-x"\nthoughtLevel: high\n').replace("你是评审。", "被改过的正文。");
+  const { merged, preservedOverrides } = mergeLocalAgentSettings(SRC, existing);
+  assert.deepEqual(preservedOverrides, ['model:"provider/model-x"', "thoughtLevel:high"]);
+  assert.match(merged, /model: "provider\/model-x"/);
+  assert.match(merged, /thoughtLevel: high/);
+  assert.match(merged, /你是评审。/);
+  assert.equal(compareAgentDefinition(SRC, merged).equal, true);
+  assert.equal(mergeLocalAgentSettings(SRC, null).merged, SRC);
 });

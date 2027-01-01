@@ -1,8 +1,10 @@
 // src/core/planner.mjs — 交易式預檢（R2）＋暫存原子切換（R4）＋EPERM/EBUSY 逐檔熱更新＋共享參考計數＋能力驅動技能落點＋裝態漂移修復（R5）＋owned-only 卸載。
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { portableAgent } from "./agent-def.mjs";
 import {
+  atomicWriteFile,
   createDirLink,
   formatBackupStamp,
   hotUpdateDirectoryFiles,
@@ -170,6 +172,20 @@ function isInstallDrifted(prev) {
     const resolved = resolveLinkTarget(prev.targetPath);
     return !resolved || !prev.linkTarget || !samePath(resolved, prev.linkTarget);
   }
+  if (prev.targetType === "file") {
+    if (!existsSync(prev.targetPath) || isLink(prev.targetPath)) return true;
+    try {
+      if (!lstatSync(prev.targetPath).isFile()) return true;
+      const raw = readFileSync(prev.targetPath, "utf-8");
+      const name = basename(prev.targetPath);
+      if (prev.portableSha256) {
+        return hashFileMap({ [name]: portableAgent(raw) }) !== prev.portableSha256;
+      }
+      return hashFileMap({ [name]: raw }) !== prev.renderedSha256;
+    } catch {
+      return true;
+    }
+  }
   if (!existsSync(prev.targetPath) || isLink(prev.targetPath)) return true;
   return hashDirectory(prev.targetPath, prev.ownedFiles) !== prev.renderedSha256;
 }
@@ -261,11 +277,15 @@ export function executeActions(
         continue;
       }
       const drifted = isInstallDrifted(prev);
+      const renderedMatch =
+        prev.targetType === "file" && prev.portableSha256 && act.portableSha256
+          ? prev.portableSha256 === act.portableSha256
+          : prev.renderedSha256 === act.renderedSha256;
       if (
         !force &&
         prev.mode === act.mode &&
         prev.sourceSha256 === act.sourceSha256 &&
-        prev.renderedSha256 === act.renderedSha256 &&
+        renderedMatch &&
         !drifted
       ) {
         prepared.push({ act, id, prev, isShared: false, skipStatus: "unchanged", skipReason: "源、渲染與安裝態雜湊皆已對齊" });
@@ -333,7 +353,7 @@ export function executeActions(
         mode: act.mode,
         targetPath: act.targetPath,
         version: act.version,
-        fileCount: act.mode === "copy" ? Object.keys(act.files ?? {}).length : 0,
+        fileCount: act.targetType === "file" ? 1 : act.mode === "copy" ? Object.keys(act.files ?? {}).length : 0,
         linkTarget: act.mode === "junction" ? act.linkTarget : null,
         degraded: act.degraded ?? [],
         ...(isShared ? { shared: true } : {}),
@@ -393,6 +413,50 @@ export function executeActions(
         targetPath: act.targetPath,
         degraded: entry.degraded,
         ...(refCount > 1 ? { sharedRefCount: refCount } : {}),
+      });
+      continue;
+    }
+
+    if (act.targetType === "file") {
+      try {
+        if (isLink(act.targetPath)) {
+          removeLinkOnly(act.targetPath);
+        }
+        atomicWriteFile(act.targetPath, act.content ?? "");
+      } catch (err) {
+        if (isLockError(err)) throw wrapLockFailure(err, hostRunning, "寫入");
+        throw err;
+      }
+      const fileName = basename(act.targetPath);
+      const entry = {
+        id,
+        harness: act.harness,
+        scope: act.scope,
+        kind: act.kind,
+        name: act.name,
+        version: act.version,
+        mode: "copy",
+        targetType: "file",
+        targetPath: act.targetPath,
+        sourceSha256: act.sourceSha256,
+        renderedSha256: act.renderedSha256,
+        ...(act.portableSha256 ? { portableSha256: act.portableSha256 } : {}),
+        ownedFiles: [fileName],
+        ownedLinks: [],
+        configPatches: [],
+        degraded: act.degraded ?? [],
+        installedAt: prev?.installedAt ?? new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      lock = upsertEntry(lock, entry);
+      results.push({
+        id,
+        status: prev ? "updated" : "installed",
+        mode: "copy",
+        targetPath: act.targetPath,
+        fileCount: 1,
+        degraded: entry.degraded,
+        swapStrategy: "file-atomic",
       });
       continue;
     }
@@ -579,6 +643,11 @@ export function executeUninstall({
         } else if (e.mode === "junction") {
           for (const l of e.ownedLinks ?? [e.targetPath]) {
             if (removeLinkOnly(l)) removed += 1;
+          }
+        } else if (e.targetType === "file") {
+          if (existsSync(e.targetPath) && !isLink(e.targetPath)) {
+            rmSync(e.targetPath, { force: true });
+            removed = 1;
           }
         } else {
           removed = removeOwnedFiles(e.targetPath, e.ownedFiles ?? []);
