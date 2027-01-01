@@ -12,6 +12,7 @@ import {
   DEFAULT_DISTILL_THRESHOLD,
   DEFAULT_MAX_CHARS,
   DEFAULT_STALE_DAYS,
+  applyDeltaPlan,
   archiveEntry,
   auditMemory,
   listLayerFiles,
@@ -127,10 +128,11 @@ function readMemoryDirOverride(root) {
 // 任何异常都输出 {error} 并 exit 1，绝不静默成功。
 // ---------------------------------------------------------------------------
 
-const SUBCOMMANDS = ["status", "add", "pending", "clear-inbox", "audit", "search", "archive", "view", "write-memory"];
+const SUBCOMMANDS = ["status", "add", "pending", "clear-inbox", "audit", "search", "archive", "view", "write-memory", "delta"];
 
 const VALUE_FLAGS = new Set([
   "--type", "--fact", "--evidence", "--cwd", "--supersedes", "--confidence",
+  "--signal", "--verify-kind", "--verify-ref",
   "--topic", "--path", "--from", "--match", "--match-file", "--reason", "--replaced-by",
   "--out", "--max-chars", "--threshold", "--max-age", "--stale-days", "--content",
 ]);
@@ -205,6 +207,9 @@ export function main(argv = process.argv.slice(2), { stdinText } = {}) {
 
     if (sub === "status") return statusOf(ctx, { maxChars, threshold, maxAgeDays });
     if (sub === "add") {
+      const cliVerify = a["verify-kind"] || a["verify-ref"]
+        ? { kind: a["verify-kind"], ref: a["verify-ref"] }
+        : undefined;
       if (a["stdin-json"]) {
         const parsed = parseStdinJsonPayload(stdinText);
         if (parsed.error) return parsed;
@@ -215,6 +220,8 @@ export function main(argv = process.argv.slice(2), { stdinText } = {}) {
           files: parsed.data.files ?? a.files,
           confidence: parsed.data.confidence ?? a.confidence,
           supersedes: parsed.data.supersedes ?? a.supersedes,
+          signal: parsed.data.signal ?? a.signal,
+          verify: parsed.data.verify ?? cliVerify,
         });
       }
       return addFact(ctx, {
@@ -224,11 +231,13 @@ export function main(argv = process.argv.slice(2), { stdinText } = {}) {
         files: a.files,
         confidence: a.confidence,
         supersedes: a.supersedes,
+        signal: a.signal,
+        verify: cliVerify,
       });
     }
     if (sub === "pending") return { records: listInbox(ctx) };
     if (sub === "clear-inbox") return clearInbox(ctx);
-    if (sub === "audit") return auditMemory(ctx, { maxChars, threshold, maxAgeDays, staleDays });
+    if (sub === "audit") return auditMemory(ctx, { maxChars, threshold, maxAgeDays, staleDays, runVerify: !!a["run-verify"] });
     if (sub === "search") {
       return searchMemory(ctx, {
         query: rest.join(" "),
@@ -265,6 +274,18 @@ export function main(argv = process.argv.slice(2), { stdinText } = {}) {
       });
     }
     if (sub === "write-memory") return writeMemoryAtomic(ctx, a.content);
+    if (sub === "delta") {
+      const parsed = parseStdinJsonPayload(stdinText);
+      if (parsed.error) return parsed;
+      return applyDeltaPlan(ctx, parsed.data, {
+        dryRun: !!a["dry-run"],
+        forceUnverified: !!a["force-unverified"],
+        allowConflicts: !!a["allow-conflicts"],
+        forceOverBudget: !!a["force-over-budget"],
+        runVerify: !!a["run-verify"],
+        maxChars,
+      });
+    }
     throw new Error(`未知子命令: ${sub ?? "(空)"} —— 只认 ${SUBCOMMANDS.join(" / ")}`);
   } catch (e) {
     return { error: String(e?.message ?? e) };
@@ -308,7 +329,7 @@ function isDirectEntry(argv1, metaUrl) {
 if (isDirectEntry(process.argv[1], import.meta.url)) {
   const argv = process.argv.slice(2);
   let stdinText;
-  if (argv.includes("--stdin-json")) {
+  if (argv.includes("--stdin-json") || argv[0] === "delta") {
     stdinText = await readStdinText();
   } else {
     if (argv[0] === "add" && !argv.includes("--fact")) argv.push("--fact", await readStdinText());

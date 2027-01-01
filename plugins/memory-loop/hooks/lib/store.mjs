@@ -14,12 +14,63 @@ import { join } from "node:path";
 /** 事实类型。 */
 export const FACT_TYPES = ["convention", "pitfall", "fact", "preference", "pointer"];
 export const CONFIDENCE_LEVELS = ["high", "medium", "low"];
+export const SIGNAL_TYPES = ["test_red_to_green", "review_finding", "user_correction"];
+export const VERIFY_KINDS = ["file_exists", "commit", "command"];
 export const FACT_MAX_CHARS = 600;
 export const EVIDENCE_MAX_CHARS = 300;
 export const SUPERSEDES_MAX_CHARS = 300;
 export const FILE_MAX_CHARS = 200;
+export const VERIFY_REF_MAX_CHARS = 200;
 
 const INBOX_DIR = "inbox";
+const COMMIT_SHA_RE = /^[0-9a-fA-F]{7,40}$/;
+
+const DESTRUCTIVE_CMD_PATTERNS = [
+  /(?:^|[;&|]\s*|\s)(?:rm|rmdir|del|erase|rd|shred|mkfs|dd|format|diskpart|remove-item|clear-content|set-content|out-file|truncate|mv|move-item|rename-item|chmod|chown)\b/i,
+  /\bgit\s+(?:push|reset\s+--hard|clean|checkout\s+--|branch\s+-D|rebase|cherry-pick|revert|commit|merge|tag\s+-d)\b/i,
+  /(?:^|[^0-9&>])>>?(?!&)/,
+];
+
+/** 检查 command 类 verify 指令是否包含破坏性写入。 */
+export function isDestructiveCommand(cmd) {
+  const s = String(cmd ?? "").trim();
+  if (!s) return false;
+  return DESTRUCTIVE_CMD_PATTERNS.some((re) => re.test(s));
+}
+
+/** 校验并规整 verify 声明。 */
+export function normalizeVerify(verify) {
+  if (verify === undefined || verify === null) return { value: undefined };
+  if (typeof verify !== "object" || Array.isArray(verify)) {
+    return { error: "verify 必须是 { kind, ref } 对象" };
+  }
+  const kind = typeof verify.kind === "string" ? verify.kind.trim().toLowerCase() : "";
+  if (!VERIFY_KINDS.includes(kind)) {
+    return { error: `未知 verify.kind「${verify.kind}」—— 只认 ${VERIFY_KINDS.join(" / ")}` };
+  }
+  const rawRef = typeof verify.ref === "string" ? verify.ref.trim() : "";
+  if (!rawRef) return { error: "verify.ref 不能为空" };
+  if (rawRef.length > VERIFY_REF_MAX_CHARS) {
+    return { error: `verify.ref 超过上限 ${VERIFY_REF_MAX_CHARS} 字符` };
+  }
+  if (kind === "file_exists") {
+    const normRef = rawRef.replace(/\\/g, "/");
+    if (normRef.startsWith("/") || /^[a-zA-Z]:/.test(normRef) || normRef.split("/").includes("..")) {
+      return { error: `verify.ref 非法相对路径（禁止绝对路径与 .. 逃逸）：${rawRef}` };
+    }
+    return { value: { kind, ref: normRef } };
+  }
+  if (kind === "commit") {
+    if (!COMMIT_SHA_RE.test(rawRef)) {
+      return { error: `verify.ref 必须是 7-40 位十六进制 Git commit SHA：${rawRef}` };
+    }
+    return { value: { kind, ref: rawRef } };
+  }
+  if (isDestructiveCommand(rawRef)) {
+    return { error: `verify.ref 拒绝破坏性写入指令：${rawRef}` };
+  }
+  return { value: { kind, ref: rawRef } };
+}
 
 /** 内容指纹：只取类型与事实正文，首尾空白不计。 */
 export function factId(type, fact) {
@@ -27,7 +78,7 @@ export function factId(type, fact) {
 }
 
 /** 校验并规整一条事实。成功返回 { record }，否则 { error }（绝不抛错）。 */
-export function normalizeFact({ type, fact, evidence, files, confidence, supersedes } = {}) {
+export function normalizeFact({ type, fact, evidence, files, confidence, supersedes, signal, verify } = {}) {
   if (!FACT_TYPES.includes(type)) {
     return { error: `未知类型「${type}」—— 只认 ${FACT_TYPES.join(" / ")}` };
   }
@@ -62,6 +113,18 @@ export function normalizeFact({ type, fact, evidence, files, confidence, superse
       return { error: `supersedes 超过上限 ${SUPERSEDES_MAX_CHARS} 字符` };
     }
     record.supersedes = supersedes.trim();
+  }
+  if (signal !== undefined && signal !== null && String(signal).trim() !== "") {
+    const s = String(signal).trim().toLowerCase();
+    if (!SIGNAL_TYPES.includes(s)) {
+      return { error: `未知信号类型「${signal}」—— 只认 ${SIGNAL_TYPES.join(" / ")}` };
+    }
+    record.signal = s;
+  }
+  if (verify !== undefined && verify !== null) {
+    const v = normalizeVerify(verify);
+    if (v.error) return { error: v.error };
+    if (v.value) record.verify = v.value;
   }
   return { record };
 }
@@ -124,6 +187,8 @@ export function addFact(ctx, input) {
       if (!record.files && n.record.files) record.files = n.record.files;
       if (!record.confidence && n.record.confidence) record.confidence = n.record.confidence;
       if (!record.supersedes && n.record.supersedes) record.supersedes = n.record.supersedes;
+      if (!record.signal && n.record.signal) record.signal = n.record.signal;
+      if (!record.verify && n.record.verify) record.verify = n.record.verify;
       if (JSON.stringify(record) === JSON.stringify(existing)) {
         return { added: false, id, duplicate: true, pending: listInbox(ctx).length }; // 没有新信息，不写
       }
@@ -159,4 +224,36 @@ export function clearInbox(ctx) {
     // 目录非空：保留
   }
   return { cleared, pending: listInbox(ctx).length };
+}
+
+/**
+ * 按 ID 列表移除指定收件箱候选（供 Delta 蒸餾只清已併入條目）。
+ * 忽略非法 ID 或不存在的文件；目录清空后自动删除。
+ */
+export function removeInboxIds(ctx, ids) {
+  const dir = inboxDir(ctx);
+  if (!existsSync(dir)) return { removed: 0, pending: 0 };
+  const idSet = new Set(
+    (Array.isArray(ids) ? ids : [])
+      .map((id) => String(id ?? "").trim())
+      .filter((id) => /^[A-Za-z0-9_-]+$/.test(id)),
+  );
+  if (idSet.size === 0) return { removed: 0, pending: listInbox(ctx).length };
+  let removed = 0;
+  for (const { name, record } of readInbox(ctx)) {
+    const fileStem = name.slice(0, -5);
+    if (!idSet.has(record.id) && !idSet.has(fileStem)) continue;
+    try {
+      rmSync(join(dir, name));
+      removed += 1;
+    } catch {
+      // 单个删不掉不影响其余
+    }
+  }
+  try {
+    rmdirSync(dir);
+  } catch {
+    // 目录非空：保留
+  }
+  return { removed, pending: listInbox(ctx).length };
 }

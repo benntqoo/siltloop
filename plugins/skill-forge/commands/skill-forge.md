@@ -17,15 +17,15 @@ argument-hint: "[可选: 名字(kebab-case)]"
 
    ```bash
    ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-   ls "$ROOT/.zcode/skills/" 2>/dev/null || echo "(本项目还没有 skill 目录)"
+   ls "$ROOT/.agents/skills/" "$ROOT/.zcode/skills/" 2>/dev/null || echo "(本项目还没有 skill 目录)"
    ```
 
-   ⚠️ 必须先解析到**仓库根**再列 —— 从子目录触发时 `.zcode/skills/` 相对路径会落空，
+   ⚠️ 必须先解析到**仓库根**再列 —— 从子目录触发时相对路径会落空，
    于是误判成「本项目还没有 skill」，接着就会新建一个和已有 skill 重复的东西。
    若已有 skill 覆盖同一主题 → **改那个，不要新建**。metadata 预算有限，重叠会拉低自动触发率。
 
-   ⚠️ 落点是**本项目**的 `.zcode/skills/`，不是全局 `~/.zcode/skills/`。
-   全局库里的同名 skill 会**遮蔽**项目级的（ZCode 规则：user scope 优先），所以别把项目专属的东西写去全局。
+   ⚠️ 主落点为**本项目**的 `.agents/skills/<kebab-name>/SKILL.md`（单层 `depth=1`、实体文件非单档 symlink，跨宿主共享），而非全局 `~/.agents/skills/` 或 `~/.zcode/skills/`。
+   全局库里的同名 skill 会**遮蔽**项目级的（user scope 优先），所以别把项目专属的东西写去全局。
 
 3. **定形态：skill 还是命令。** 问一句 —— 模型需要自己够到它吗？
 
@@ -35,7 +35,7 @@ argument-hint: "[可选: 名字(kebab-case)]"
 
 4. **写文件**（都在项目根下，随 git 提交；名字用 `$ARGUMENTS` 指定的，未指定就拟一个并说明理由）。
 
-   **A. skill** —— `.zcode/skills/<name>/SKILL.md`
+   **A. skill** —— `.agents/skills/<name>/SKILL.md`（单层 `depth=1`、实体文件）
 
    ```yaml
    ---
@@ -51,6 +51,7 @@ argument-hint: "[可选: 名字(kebab-case)]"
    正文要求：
 
    - **命令写全**，不要写「运行相应的命令」
+   - **可验证契约（必填）**：正文必须包含**至少 1 条可执行验证指令**（例如 `## 验证` 节中的具体命令与预期输出）；若属纯人工判断流程，须在 `metadata` 或正文显式标注 `manual-verify: <原因>`
    - **判据写明** —— 什么情况下算对，什么情况下算错
    - **坑单独成节**，写清 现象 → 原因 → 解法
    - **完成判据写两件事**：怎么分辨「做完了」，以及要求有多满（「逐个核对」比「列出来」逼得紧）。
@@ -78,9 +79,18 @@ argument-hint: "[可选: 名字(kebab-case)]"
    - 要用某个 skill 就写「调 Skill 工具，名字是 X」；命令调不到别的命令
    - 文件名（去 `.md`）只允许小写字母、数字、`_`、`:`、`-`
 
-5. **验规格。** skill：`description` 不能超 1024 字符，`name` 不能缺 —— 这两个任一不合规，整条 skill 会被静默丢弃。
-   两种形态都要跑 `git check-ignore -v <路径>`：有输出就是写了不随仓库走的文件（有的仓库忽略整个 `.zcode/`）——
-   停下报告，由用户定落点（`.agents/` 下的同名目录也在扫描范围内）。
+5. **入库五道验证闸（必跑）。**
+   - 落盘后运行入库验证闸（同时核对落点与 `git check-ignore`、可验证契约、frontmatter `[OK]`、清单预算 85% 告警 / 100% 阻挡、以及用户级同名遮蔽）：
+
+     ```bash
+     node <skill-forge>/scripts/skill-budget.mjs --gate "$ROOT/.agents/skills/<name>"
+     ```
+
+   - **任一阻挡项未过（exit 1）不得宣称入库完成**：
+     - 预算 ≥ 85%：先评估合并既有 skill 或改为零预算命令；超 100% 必须压缩或调整预算后重跑；
+     - Frontmatter 非 `[OK]`（缺 `name`/`description`、超 1024 字符或多余顶层键）：修正后重跑；
+     - 被 `.gitignore` 忽略或存在用户级同名遮蔽：停下报告，由用户裁决。
+   - 命令形态仍须跑 `git check-ignore -v <路径>`，有输出即停下报告。
 
 6. **报结果。** 一句话：路径 + 形态（skill / 命令）+ 覆盖什么场景。不要问「还要不要改」。
 

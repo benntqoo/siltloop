@@ -18,7 +18,8 @@
 // 只读，不写任何文件。`--lint` 按宿主的规格逐条体检 frontmatter：description 的字符数、顶层键、会不会被丢弃
 // （规则同读自 NodeSkillAdapter）。
 
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +28,7 @@ import { normPath, resolveSkillTarget } from "../hooks/lib/project.mjs";
 export const LISTING_HEADER = "The following skills are available for use with the Skill tool:";
 export const LINE_CAP = 250;
 export const DEFAULT_BUDGET = 20000;
+export const BUDGET_WARN_RATIO = 0.85;
 const OFFICIAL = "zcode-plugins-official";
 
 /**
@@ -376,11 +378,16 @@ export function report(result, costs = []) {
     lines.push(`  候选 ${cost.name}：+${fmt(cost.chars)} 字符`);
   }
   if (costs.length) {
+    const projected = result.total + costs.reduce((sum, c) => sum + c.chars, 0);
+    const ratio = result.budget > 0 ? projected / result.budget : 0;
     lines.push(
       headroom >= 0
-        ? `  加入后约 ${fmt(result.total + costs.reduce((sum, c) => sum + c.chars, 0))} / ${fmt(result.budget)}，余 ${fmt(headroom)} 字符`
+        ? `  加入后约 ${fmt(projected)} / ${fmt(result.budget)}，余 ${fmt(headroom)} 字符`
         : `  加入后超出预算 ${fmt(-headroom)} 字符 —— 整份清单会降级成只有名字`,
     );
+    if (headroom >= 0 && ratio >= BUDGET_WARN_RATIO) {
+      lines.push(`  告警：加入后已达预算 ${Math.round(ratio * 100)}%（≥ 85%），建议先考虑合并既有 skill 或改为命令（零预算）`);
+    }
   }
   for (const note of result.notes) lines.push(`  注：${note}`);
   return lines.join("\n");
@@ -406,18 +413,224 @@ export function lintReport(result) {
   return lines.join("\n");
 }
 
+const VERIFY_HEADING_RE = /^#{1,4}\s+.*(?:驗證|验证|verify|verification|檢驗|检验|測試|测试)/i;
+const MANUAL_VERIFY_RE = /^\s*(?:[-*]\s+)?manual-verify\s*:\s*(\S.*)$/im;
+const SHELL_FENCE_RE = /```(?:bash|sh|shell|zsh|powershell|pwsh|cmd)\r?\n([\s\S]*?)```/i;
+
+/**
+ * 检查 SKILL.md 可验证契约（v2 §3.2 闸门 2）：
+ * - 正文或 metadata 显式标注 `manual-verify: <原因>` → 通过（manual-verify）
+ * - 正文含验证节（含代码块或反引号命令）或可执行 shell 代码块 → 通过（executable）
+ * - 否则不通过
+ */
+export function checkVerifyContract(text) {
+  const source = String(text ?? "").replace(/^\uFEFF/, "");
+  const manual = MANUAL_VERIFY_RE.exec(source);
+  if (manual) {
+    return { ok: true, mode: "manual-verify", reason: manual[1].trim() };
+  }
+  const body = source.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
+  const lines = body.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (!VERIFY_HEADING_RE.test(lines[i])) continue;
+    const level = (lines[i].match(/^#+/)?.[0].length) ?? 2;
+    const secLines = [];
+    for (let j = i + 1; j < lines.length; j++) {
+      const hm = /^(#{1,4})\s+/.exec(lines[j]);
+      if (hm && hm[1].length <= level) break;
+      secLines.push(lines[j]);
+    }
+    const secText = secLines.join("\n");
+    if (/```[\s\S]+?```/.test(secText) || /`[^`\n]+`/.test(secText)) {
+      return { ok: true, mode: "executable", reason: "" };
+    }
+  }
+  const shellMatch = SHELL_FENCE_RE.exec(body);
+  if (shellMatch && shellMatch[1].trim().length > 0) {
+    return { ok: true, mode: "executable", reason: "" };
+  }
+  return { ok: false, mode: "missing", reason: "SKILL.md 缺少可执行验证指令（或显式 manual-verify: <原因>）" };
+}
+
+/**
+ * 技能入库五道验证闸（v2 §3.2）：
+ *   1. 落点与结构合规（实体文件非单档 symlink、单层 depth=1、未被 git check-ignore 忽略）
+ *   2. 可验证契约（可执行验证指令或 manual-verify: <原因>）
+ *   3. Frontmatter 规格必须为 [OK]（零 DROP、零多余顶层键）
+ *   4. 清单预算守卫（≥85% 警告、>100% 阻挡新建）
+ *   5. 去重与同名遮蔽检查（用户级同名遮蔽阻挡、工作区重复提示）
+ */
+export function checkSkillAdmission(skillDir, {
+  home = homedir(),
+  root = process.cwd(),
+  appDir = defaultAppDir(),
+  cliDir = null,
+  budget = 0,
+  plugin = "",
+  checkGitIgnore = true,
+} = {}) {
+  const dirAbs = resolve(skillDir);
+  const skillFile = join(dirAbs, "SKILL.md");
+  if (!existsSync(skillFile)) {
+    return {
+      ok: false,
+      blocked: true,
+      errors: [`候选目录里没有 SKILL.md：${skillDir}`],
+      warnings: [],
+      checks: {},
+    };
+  }
+
+  const errors = [];
+  const warnings = [];
+  const text = readFileSync(skillFile, "utf8");
+  const fm = parseFrontmatter(text);
+  const name = hostScalar(fm.name) || basename(dirAbs);
+  const target = resolveSkillTarget(root);
+
+  // 闸门 1：落点与结构合规
+  const isSymlink = lstatSync(skillFile).isSymbolicLink();
+  if (isSymlink) errors.push("SKILL.md 必须为实体文件，禁止单档 symlink");
+
+  let depthOk = true;
+  for (const relBase of [".agents/skills", ".zcode/skills"]) {
+    const baseAbs = resolve(target.root, relBase);
+    const rel = relative(baseAbs, skillFile).replace(/\\/g, "/");
+    if (!rel.startsWith("..") && !rel.startsWith("/")) {
+      const segs = rel.split("/");
+      if (segs.length !== 2) {
+        depthOk = false;
+        errors.push(`技能目录深度超出单层（depth=1）限制：${rel}`);
+      } else if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(segs[0])) {
+        warnings.push(`技能目录名建议使用 kebab-case：${segs[0]}`);
+      }
+      break;
+    }
+  }
+
+  let gitIgnored = false;
+  if (checkGitIgnore && existsSync(join(target.root, ".git"))) {
+    const gi = spawnSync("git", ["check-ignore", "-v", skillFile], {
+      cwd: target.root,
+      encoding: "utf-8",
+      timeout: 1500,
+    });
+    if (!gi.error && gi.status === 0 && gi.stdout.trim()) {
+      gitIgnored = true;
+      errors.push(`技能文件被 .gitignore 忽略，无法随仓版控：${gi.stdout.trim()}`);
+    }
+  }
+
+  // 闸门 2：可验证契约
+  const verifyContract = checkVerifyContract(text);
+  if (!verifyContract.ok) errors.push(verifyContract.reason);
+
+  // 闸门 3：Frontmatter 规格 [OK]
+  const lint = lintSkill(text);
+  const rank = lint.verdicts.some((v) => v.startsWith("dropped"))
+    ? "DROP"
+    : lint.verdicts.length > 0
+      ? "WARN"
+      : "OK";
+  if (rank !== "OK") {
+    errors.push(`Frontmatter 未达 [OK]（${rank}）：${lint.verdicts.join("；")}`);
+  }
+
+  // 闸门 4：清单预算守卫
+  const collected = collectSkills({ home, root, appDir, cliDir });
+  if (budget > 0) collected.budget = budget;
+  const candidateCost = costOf([dirAbs], plugin)[0];
+  const normFile = normPath(skillFile);
+  const alreadyCounted = collected.entries.some((e) => normPath(e.file) === normFile);
+  const added = alreadyCounted
+    ? 0
+    : candidateCost.chars + (collected.entries.length > 0 ? 1 : LISTING_HEADER.length + 2);
+  const projected = collected.total + added;
+  const ratio = collected.budget > 0 ? Number((projected / collected.budget).toFixed(4)) : 0;
+  let budgetStatus = "OK";
+  if (projected > collected.budget) {
+    budgetStatus = "BLOCK";
+    errors.push(`清单预算超限（${fmt(projected)} / ${fmt(collected.budget)} 字符，${Math.round(ratio * 100)}% > 100%），阻挡新建`);
+  } else if (ratio >= BUDGET_WARN_RATIO) {
+    budgetStatus = "WARN";
+    warnings.push(`清单预算已达 ${Math.round(ratio * 100)}%（≥ 85%），建议先考虑合并既有 skill 或改为命令（零预算）`);
+  }
+
+  // 闸门 5：去重与同名遮蔽检查
+  const shadowedByUser = collected.entries.find(
+    (e) => e.group === "user" && !e.plugin && e.name === name && normPath(e.file) !== normFile,
+  );
+  if (shadowedByUser) {
+    errors.push(`同名遮蔽风险：用户级技能 ${shadowedByUser.file} 会覆盖项目级同名技能 ${name}`);
+  }
+  const duplicateWorkspace = collected.entries.find(
+    (e) => e.group === "workspace" && !e.plugin && e.name === name && normPath(e.file) !== normFile,
+  );
+  if (duplicateWorkspace) {
+    warnings.push(`工作区已存在同名技能：${duplicateWorkspace.file}`);
+  }
+
+  return {
+    ok: errors.length === 0,
+    blocked: errors.length > 0,
+    name,
+    file: skillFile,
+    errors,
+    warnings,
+    checks: {
+      location: { ok: !isSymlink && depthOk && !gitIgnored, isSymlink, depthOk, gitIgnored },
+      verifyContract,
+      lint: { ok: rank === "OK", rank, ...lint },
+      budget: {
+        ok: budgetStatus !== "BLOCK",
+        status: budgetStatus,
+        current: collected.total,
+        added,
+        projected,
+        limit: collected.budget,
+        ratio,
+      },
+      shadowing: {
+        ok: !shadowedByUser,
+        shadowedBy: shadowedByUser?.file ?? null,
+        duplicateWorkspace: duplicateWorkspace?.file ?? null,
+      },
+    },
+  };
+}
+
+export function admissionReport(res) {
+  const status = res.ok ? (res.warnings.length ? "PASS (WARN)" : "PASS") : "BLOCK";
+  const lines = [`[${status}] skill 入库验证闸：${res.name ?? "(unknown)"}`];
+  if (res.checks?.budget) {
+    const b = res.checks.budget;
+    lines.push(`  预算：${fmt(b.projected)} / ${fmt(b.limit)} 字符（${Math.round(b.ratio * 100)}%，状态 ${b.status}）`);
+  }
+  if (res.checks?.lint) {
+    lines.push(`  Frontmatter：[${res.checks.lint.rank}] desc=${res.checks.lint.descriptionChars} 字符`);
+  }
+  if (res.checks?.verifyContract) {
+    lines.push(`  验证契约：${res.checks.verifyContract.ok ? `OK (${res.checks.verifyContract.mode})` : "MISSING"}`);
+  }
+  for (const w of res.warnings ?? []) lines.push(`  警告：${w}`);
+  for (const e of res.errors ?? []) lines.push(`  阻挡：${e}`);
+  return lines.join("\n");
+}
+
 /**
  * 命令行：`--root` `--home` `--app-dir` `--budget`（仅覆盖显示的预算）；`--cost <目录,…>` 估算候选的边际成本，
- * `--as <插件名>` 按插件 skill 计；`--lint` 逐条报 frontmatter 规格；`--json` 输出结构化结果（每条带 lint）。
+ * `--as <插件名>` 按插件 skill 计；`--lint` 逐条报 frontmatter 规格；`--gate <目录>` 执行入库五道验证闸；
+ * `--json` 输出结构化结果（每条带 lint）。
  */
 export function main(argv = process.argv.slice(2)) {
-  const opts = { root: process.cwd(), home: homedir(), appDir: defaultAppDir(), cost: [], as: "", json: false, lint: false, budget: 0 };
+  const opts = { root: process.cwd(), home: homedir(), appDir: defaultAppDir(), cost: [], as: "", gate: "", json: false, lint: false, budget: 0 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") opts.json = true;
     else if (a === "--lint") opts.lint = true;
     else if (a === "--cost") opts.cost.push(...String(argv[++i] ?? "").split(",").filter(Boolean));
     else if (a === "--as") opts.as = String(argv[++i] ?? "");
+    else if (a === "--gate") opts.gate = String(argv[++i] ?? "");
     else if (a === "--root" || a === "--home" || a === "--app-dir" || a === "--budget") {
       const v = argv[++i];
       if (a === "--budget") opts.budget = Number(v);
@@ -425,6 +638,17 @@ export function main(argv = process.argv.slice(2)) {
     } else return { error: `未知参数：${a}` };
   }
   try {
+    if (opts.gate) {
+      const res = checkSkillAdmission(opts.gate, {
+        home: opts.home,
+        root: opts.root,
+        appDir: opts.appDir,
+        budget: opts.budget,
+        plugin: opts.as,
+      });
+      if (opts.json) return res.blocked ? { ...res, exitCode: 1 } : res;
+      return res.blocked ? { error: admissionReport(res) } : { text: admissionReport(res) };
+    }
     const result = collectSkills(opts);
     if (opts.budget > 0) result.budget = opts.budget;
     const costs = opts.cost.length ? costOf(opts.cost, opts.as) : [];
@@ -451,4 +675,5 @@ if (isDirectEntry(process.argv[1], import.meta.url)) {
     process.exit(1);
   }
   console.log(out.text ?? JSON.stringify(out, null, 2));
+  if (out.exitCode) process.exit(out.exitCode);
 }

@@ -38,7 +38,7 @@ node "$ML" status                        # → JSON: {root, memoryDir, pending, 
 
 2. **快捷只读子模式**：
    - `$ARGUMENTS` 是 `status` → 只汇报待蒸馏条数、截断率（`usageRatio`）、专题/归档数，到此为止。
-   - `$ARGUMENTS` 是 `audit` → 跑 `node "$ML" audit`，汇报断径、超限与长寿未复核项。
+   - `$ARGUMENTS` 是 `audit` → 跑 `node "$ML" audit`（需要执行 `command` 类 `verify` 重验时显式加 `--run-verify`），汇报断径、超限、长寿未复核、收件箱 `VERIFIED`/`UNVERIFIED` 状态与冲突清单。
    - `$ARGUMENTS` 以 `search ` 开头 → 跑 `node "$ML" search <关键词>`（支持 `--topic` / `--path` / `--include-archive` / `--json`；注意：带 `--topic` 时只搜该专题、不扫 `archive/`；搜以 `--` 开头的词请先加 `--` 分隔）。
    - `$ARGUMENTS` 是 `view` → 跑 `node "$ML" view`，生成单档 HTML 检视器（默认 `<memoryDir>/.viewer.html`；本仓 `.gitignore` 已忽略，**其它仓库请自行将 `.agents/memory/.viewer.html` 与 `.agents/memory/.MEMORY.md.bak` 加入 `.gitignore` 或 `.git/info/exclude`**）并汇报路径。
 
@@ -57,24 +57,25 @@ node "$ML" status                        # → JSON: {root, memoryDir, pending, 
    - **候选之间相互矛盾** —— 以来源更新、证据更硬的那条为准，并在记忆里写明日期。
    - 拿不准某条是否仍然成立 → 去仓库里核实（文件还在不在、代码是否已改），**不要凭印象**。
 
-5. **两阶段确认（必须）**：
-   - 正式写入前**必须**先输出分类表（并入 / 取代 / 归档 / 丢弃）与目标 `MEMORY.md` 的变更 diff，等待用户明确确认（`--dry-run` 模式即停在此步）；用户确认前不得改文件、不得清空收件箱。
+5. **两阶段确认与结构化 Delta（必须）**：
+   - 蒸馏与维护统一采结构化 **Delta Plan**（`ADD` / `EDIT` / `SUPERSEDE` / `ARCHIVE`），**禁止整档重写**（未点名条目必须逐字原样保留）。
+   - 正式写入前**必须**先通过 `node "$ML" delta --dry-run` 预检并输出分类表、`[VERIFIED]`/`[UNVERIFIED]`/`[CONFLICT]` 标记与逐条 diff，等待用户明确确认（`--dry-run` 模式即停在此步）；用户确认前不得改文件、不得清空收件箱。
+   - 含 `UNVERIFIED` 候选时禁止无确认并入（须由用户决定更新证据、丢弃或显式 `--force-unverified`）；含 `CONFLICT` 候选禁止直接 `ADD`，须裁决为 `SUPERSEDE`、`EDIT` 或丢弃。
 
-6. **原子写入 `$MEM/MEMORY.md`（必须，且先写校验后再清收件箱）**：
+6. **原子套用 Delta（必须，先归档后改写、校验后再清对应收件箱条目）**：
    - 首行保留 `<!-- memory-loop -->`；高优先必留项可标 `[pin]`。
-   - 开头写明「真值载体优先」：规则看 `AGENTS.md`、待办看 HANDOFF、细节看 docs —— 记忆只放它们没写的。
-   - **按主题分组，不按时间**；每条一行（或带缩进延续行），短到能被扫读；每条带日期。
-   - 整份 `MEMORY.md` 尽量控制在 4000 字符内（`status` 的 `usageRatio` < 80%）；长专题下沉到 `topics/*.md`。
-   - **必须**通过原子写入入口落盘（自动备份 `.MEMORY.md.bak` → `.tmp` → `rename` → 内容校验）：
+   - 整份 `MEMORY.md` 尽量控制在 4000 字符内（`status` 的 `usageRatio` < 80%）；长专题下沉到 `topics/*.md`；超限且无对应 `ARCHIVE` 动作时预检自动阻挡。
+   - **优先**通过 `delta` 子命令原子套用（`SUPERSEDE`/`ARCHIVE` 先原子写入 `archive/YYYY-MM.md` 并校验，再原子更新 `MEMORY.md` 并仅清已并入的 `inboxIds`）：
 
    ```bash
-   node "$ML" write-memory <<'EOF'
-   <!-- memory-loop -->
-   ...
+   node "$ML" delta <<'EOF'
+   { "operations": [ ... ] }
    EOF
    ```
 
-7. **清空收件箱**（仅在第 6 步校验成功后执行）：
+   - 若须初始化空 `MEMORY.md`，可经 `node "$ML" write-memory` 原子写入（自动备份 `.MEMORY.md.bak` → `.tmp` → `rename` → 内容校验）。
+
+7. **清空剩余收件箱**（若第 6 步已通过 `delta` 的 `inboxIds` 清掉已并入条目，仅在确认丢弃其余候选后才执行 `clear-inbox`）：
 
    ```bash
    node "$ML" clear-inbox
