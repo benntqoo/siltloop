@@ -2,7 +2,7 @@
 // 依 docs/spec/adapter-skills-spec.md §2 & §3.2 與 docs/research/subagent-hook-support.md §4.3 實作。
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { isLink } from "../core/fs-ops.mjs";
 import { planSkillAction, resolveSkillTargetDir } from "../core/planner.mjs";
 
@@ -10,6 +10,22 @@ export const STANDARD_SKILLS = [
   { name: "cross-review", version: "1.2.0" },
   { name: "doc-protocol", version: "1.0.0" },
 ];
+
+/** 在 PATH 環境變數中搜尋指定 CLI 可執行檔（純檔案存在性檢查，零子行程、可注入 env 測試）。 */
+function findCliOnPath(cliName, env = process.env, platform = process.platform) {
+  const rawPath = env?.PATH ?? env?.Path ?? "";
+  if (!rawPath) return null;
+  const exts = platform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
+  for (const dir of rawPath.split(delimiter)) {
+    const trimmed = dir.trim().replace(/^"|"$/g, "");
+    if (!trimmed) continue;
+    for (const ext of exts) {
+      const candidate = join(trimmed, `${cliName}${ext}`);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
 
 /**
  * 建立純技能層 Harness Adapter。
@@ -24,6 +40,8 @@ export function createSkillsAdapter({
   defaultConfigRel,
   envKeys = [],
   jsonConfigFile = null,
+  installMarkerFiles = null,
+  installCliNames = null,
   capabilities,
   skills = STANDARD_SKILLS,
 }) {
@@ -126,7 +144,31 @@ export function createSkillsAdapter({
         });
       }
 
-      const installed = existsSync(selectedRoot);
+      let installed;
+      if ((installMarkerFiles && installMarkerFiles.length > 0) || (installCliNames && installCliNames.length > 0)) {
+        let markerFound = false;
+        for (const rel of installMarkerFiles ?? []) {
+          const markerPath = join(selectedRoot, rel);
+          const exists = existsSync(markerPath);
+          probeTrace.push({ source: "install_marker", path: markerPath, exists, selected: false });
+          if (exists) markerFound = true;
+        }
+        let cliFound = false;
+        for (const cliName of installCliNames ?? []) {
+          const foundPath = findCliOnPath(cliName, env);
+          probeTrace.push({
+            source: "path_cli",
+            cli: cliName,
+            path: foundPath,
+            exists: Boolean(foundPath),
+            selected: false,
+          });
+          if (foundPath) cliFound = true;
+        }
+        installed = markerFound || cliFound;
+      } else {
+        installed = existsSync(selectedRoot);
+      }
       return {
         id,
         installed,

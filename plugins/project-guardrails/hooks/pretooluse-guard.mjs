@@ -30,12 +30,14 @@ try {
   if (!g || g.rules.length === 0) emitPass();
 
   const toolName = field(payload, "tool_name", "toolName") || "";
+  const rawToolName = field(payload, "raw_tool_name", "rawToolName") || payload?.toolCall?.name || "";
+  const toolNames = rawToolName && rawToolName.toLowerCase() !== toolName.toLowerCase() ? [toolName, rawToolName] : toolName;
   const toolInput = field(payload, "tool_input", "toolInput") || {};
   // 每个字段单独匹配（lib/guard.mjs 的 matchFields）：没有可匹配的字段就没有意见。
   const fields = matchFields(toolInput);
   if (fields.length === 0) emitPass();
 
-  const hit = evaluate(g, toolName, fields);
+  const hit = evaluate(g, toolNames, fields);
   if (!hit) emitPass(); // 没命中任何规则 → 放行
 
   emitPermission(hit.action, `[guardrails] ${hit.reason}`);

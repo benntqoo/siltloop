@@ -153,16 +153,20 @@ export function matchFields(input) {
   return fields;
 }
 
-/** 工具名匹配：大小写不敏感；`*` 匹配全部，也支持 `Bash|Write`。 */
+/** 工具名匹配：大小写不敏感；`*` 匹配全部，也支持 `Bash|Write`；支持传入数组（规范名 + 宿主原名一并比对）。 */
 function toolMatches(ruleTool, toolName) {
   if (ruleTool === "*") return true;
-  if (!toolName) return false;
-  const t = toolName.toLowerCase();
-  return ruleTool
+  const candidates = Array.isArray(toolName)
+    ? toolName.filter((x) => typeof x === "string" && x).map((x) => x.toLowerCase())
+    : typeof toolName === "string" && toolName
+      ? [toolName.toLowerCase()]
+      : [];
+  if (candidates.length === 0) return false;
+  const allowed = ruleTool
     .split("|")
     .map((s) => s.trim().toLowerCase())
-    .filter(Boolean)
-    .includes(t);
+    .filter(Boolean);
+  return candidates.some((t) => allowed.includes(t));
 }
 
 /**

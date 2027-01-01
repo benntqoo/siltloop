@@ -849,7 +849,11 @@ test("M2 多 Harness 專案級共享安裝（antigravity+codex+opencode+gemini-c
     JSON.stringify({
       version: 1,
       context: ["本專案禁止使用 npm install"],
-      rules: [{ tool: "run_command", pattern: "\\bnpm\\s+install\\b", action: "deny", reason: "請改用 pnpm" }],
+      rules: [
+        { tool: "Bash", pattern: "^\\s*npm\\s+install\\b", action: "deny", reason: "請改用 pnpm" },
+        { tool: "Bash|Write", pattern: "\\.env$", action: "deny", reason: "禁止寫入 .env" },
+        { tool: "run_command", pattern: "^\\s*rm\\s+-rf\\b", action: "deny", reason: "禁止危險刪除" },
+      ],
     }),
   );
 
@@ -876,17 +880,23 @@ test("M2 多 Harness 專案級共享安裝（antigravity+codex+opencode+gemini-c
   assert.equal(isLink(wbDoc), false);
   assert.equal(existsSync(join(wbDoc, "SKILL.md")), true);
 
-  // 2. doctor 針對全部 5 家 harness 全綠
+  // 2. doctor 針對全部 5 家 harness 全綠（且每家皆實際納入篩選檢查，防 MU5 回歸）
   const docAll = runCliInCopy(
     ["doctor", "--harness", allHarnesses, "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
     fakeRepo,
   );
   assert.equal(docAll.exitCode, 0, JSON.stringify(docAll.payload));
   assert.equal(docAll.payload.hardFails, 0);
+  for (const hName of ["antigravity", "codex", "opencode", "gemini-cli", "workbuddy"]) {
+    assert.ok(
+      docAll.payload.checks.some((c) => c.code === "D5" && c.subject.startsWith(`${hName}:`)),
+      `doctor 多 harness 篩選必須實際檢查 ${hName} 的條目`,
+    );
+  }
 
-  // 3. 實跑已安裝的 project-guardrails shim（PreToolUse 擋 CommandLine: "npm install lodash"）
+  // 3. 實跑已安裝的 project-guardrails shim：B1 文件格式（Bash、Bash|Write）與宿主原名（run_command）皆須攔截
   const pgDir = join(fakeProj, ".agents", "plugins", "project-guardrails");
-  const pgRes = spawnSync(process.execPath, [join(pgDir, "shims", "antigravity-hook.mjs"), "pretooluse-guard"], {
+  const pgBash = spawnSync(process.execPath, [join(pgDir, "shims", "antigravity-hook.mjs"), "pretooluse-guard"], {
     cwd: pgDir,
     input: JSON.stringify({
       conversationId: "conv-pg",
@@ -898,16 +908,70 @@ test("M2 多 Harness 專案級共享安裝（antigravity+codex+opencode+gemini-c
     encoding: "utf-8",
     env: { ...process.env, PLUGIN_ROOT: pgDir, PLUGIN_TELEMETRY: "off" },
   });
-  assert.equal(pgRes.status, 0, pgRes.stderr);
-  const pgOut = JSON.parse(pgRes.stdout);
-  assert.equal(pgOut.decision, "deny");
-  assert.match(pgOut.reason, /請改用 pnpm/);
+  assert.equal(pgBash.status, 0, pgBash.stderr);
+  const pgBashOut = JSON.parse(pgBash.stdout);
+  assert.equal(pgBashOut.decision, "deny", "B1：文件格式 tool:Bash 必須攔截 Antigravity run_command");
+  assert.match(pgBashOut.reason, /請改用 pnpm/);
 
-  // 4. 實跑已安裝的 skill-forge shim（Stop 首次觸發 continue，continuationActive: true 放行）
+  const pgWrite = spawnSync(process.execPath, [join(pgDir, "shims", "antigravity-hook.mjs"), "pretooluse-guard"], {
+    cwd: pgDir,
+    input: JSON.stringify({
+      conversationId: "conv-pg",
+      workspacePaths: [fakeProj],
+      cwd: fakeProj,
+      hookEventName: "PreToolUse",
+      toolCall: { id: "tc-2", name: "write_file", args: { Path: join(fakeProj, ".env"), Content: "SECRET=1" } },
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: pgDir, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(pgWrite.status, 0, pgWrite.stderr);
+  const pgWriteOut = JSON.parse(pgWrite.stdout);
+  assert.equal(pgWriteOut.decision, "deny", "B1：tool:Bash|Write 必須攔截 Antigravity write_file");
+  assert.match(pgWriteOut.reason, /禁止寫入 \.env/);
+
+  const pgNative = spawnSync(process.execPath, [join(pgDir, "shims", "antigravity-hook.mjs"), "pretooluse-guard"], {
+    cwd: pgDir,
+    input: JSON.stringify({
+      conversationId: "conv-pg",
+      workspacePaths: [fakeProj],
+      cwd: fakeProj,
+      hookEventName: "PreToolUse",
+      toolCall: { id: "tc-3", name: "run_command", args: { CommandLine: "rm -rf /tmp/demo" } },
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: pgDir, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(pgNative.status, 0, pgNative.stderr);
+  assert.equal(JSON.parse(pgNative.stdout).decision, "deny", "B1：以宿主原名 run_command 寫的規則亦須相容");
+
+  // 4. 實跑已安裝的 skill-forge shim（SessionStart 與 Stop 皆指向 .agents/skills；Stop 無 lastAssistantMessage 時從 transcriptPath 取）
   const sfDir = join(fakeProj, ".agents", "plugins", "skill-forge");
   const sfDataDir = join(scratch, "sf-data");
+  const sfSession = spawnSync(process.execPath, [join(sfDir, "shims", "antigravity-hook.mjs"), "session-skill-rules"], {
+    cwd: sfDir,
+    input: JSON.stringify({
+      conversationId: "conv-sf-ss",
+      workspacePaths: [fakeProj],
+      cwd: fakeProj,
+      hookEventName: "SessionStart",
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: sfDir, PLUGIN_DATA: sfDataDir, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(sfSession.status, 0, sfSession.stderr);
+  const sfSessionText = JSON.parse(sfSession.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+  assert.match(sfSessionText, /\.agents\/skills/, "S1：SessionStart 注入落點應為 .agents/skills");
+  assert.doesNotMatch(sfSessionText, /\.zcode\/skills/, "S1：SessionStart 不得指向 .zcode/skills");
+  assert.doesNotMatch(sfSessionText, /上下文已被压缩/, "B2：一般啟動不應謊稱上下文已被壓縮");
+
   const richReply =
     "已完成 src/core/planner.mjs 與 src/adapters/codex.mjs 的整合配置，踩坑根因是 Windows 目錄連結不能用單檔 symlink，正确的是必須用目錄級 junction 並在測試驗證通過。";
+  const sfTranscript = join(scratch, "transcript.jsonl");
+  writeFileSync(
+    sfTranscript,
+    JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: richReply }) + "\n",
+  );
   const sfStop1 = spawnSync(process.execPath, [join(sfDir, "shims", "antigravity-hook.mjs"), "stop-skill-nudge"], {
     cwd: sfDir,
     input: JSON.stringify({
@@ -915,14 +979,18 @@ test("M2 多 Harness 專案級共享安裝（antigravity+codex+opencode+gemini-c
       workspacePaths: [fakeProj],
       cwd: fakeProj,
       hookEventName: "Stop",
-      lastAssistantMessage: richReply,
+      transcriptPath: sfTranscript,
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
     }),
     encoding: "utf-8",
     env: { ...process.env, PLUGIN_ROOT: sfDir, PLUGIN_DATA: sfDataDir, PLUGIN_TELEMETRY: "off" },
   });
   assert.equal(sfStop1.status, 0, sfStop1.stderr);
   const sfOut1 = JSON.parse(sfStop1.stdout);
-  assert.equal(sfOut1.decision, "continue");
+  assert.equal(sfOut1.decision, "continue", "B2：Stop 無 lastAssistantMessage 時應由 transcriptPath 回填並觸發 continue");
+  assert.match(sfOut1.reason, /\.agents\/skills/, "S1：Stop 提示落點應為 .agents/skills");
+  assert.doesNotMatch(sfOut1.reason, /\.zcode\/(?:skills|commands)/, "S1：Stop 提示不得殘留 .zcode/skills 或 .zcode/commands");
 
   const sfStop2 = spawnSync(process.execPath, [join(sfDir, "shims", "antigravity-hook.mjs"), "stop-skill-nudge"], {
     cwd: sfDir,
@@ -931,8 +999,8 @@ test("M2 多 Harness 專案級共享安裝（antigravity+codex+opencode+gemini-c
       workspacePaths: [fakeProj],
       cwd: fakeProj,
       hookEventName: "Stop",
+      transcriptPath: sfTranscript,
       continuationActive: true,
-      lastAssistantMessage: richReply,
     }),
     encoding: "utf-8",
     env: { ...process.env, PLUGIN_ROOT: sfDir, PLUGIN_DATA: sfDataDir, PLUGIN_TELEMETRY: "off" },

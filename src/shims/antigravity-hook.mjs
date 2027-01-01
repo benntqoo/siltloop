@@ -3,9 +3,111 @@
 // R9：失敗路徑維持 stdout {} + exit 0（fail-open），但向 stderr 輸出單行失敗摘要
 // （若設 HARNESS_SHIM_DEBUG=1 亦附加 JSONL 至 <pluginRoot>/.shim-debug.log），避免失敗與真放行不可區分。
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+/**
+ * ZCode → Antigravity 工具名映射（單一真源，供 antigravity adapter 子代理轉譯與 shim 共用）。
+ * 依 Antigravity 內建遷移指引（migrate-agent-settings）：
+ *   Read/Glob/Grep → read_file、Edit → edit_file、Write → write_file、
+ *   Bash → [run_command, manage_task]、WebSearch/WebFetch → search_web、Skill → null（無對應）。
+ */
+export const ZCODE_TO_AGY_TOOLS = {
+  Read: ["read_file"],
+  Glob: ["read_file"],
+  Grep: ["read_file"],
+  Edit: ["edit_file"],
+  Write: ["write_file"],
+  Bash: ["run_command", "manage_task"],
+  WebSearch: ["search_web"],
+  WebFetch: ["search_web"],
+  Skill: null,
+};
+
+/**
+ * Antigravity PreToolUse toolCall.name → ZCode 標準工具名映射。
+ * 涵蓋 Antigravity 2.x 現行工具名（run_command/write_file/edit_file/read_file/search_web）
+ * 與舊版／IDE 步階名（view_file/write_to_file/replace_file_content/multi_replace_file_content）。
+ * 未收錄的工具名原樣透傳，不猜測。
+ */
+export const AGY_TO_ZCODE_TOOL = {
+  run_command: "Bash",
+  write_file: "Write",
+  write_to_file: "Write",
+  edit_file: "Edit",
+  replace_file_content: "Edit",
+  multi_replace_file_content: "Edit",
+  read_file: "Read",
+  view_file: "Read",
+  search_web: "WebSearch",
+  read_url_content: "WebFetch",
+  grep_search: "Grep",
+  find_by_name: "Glob",
+  list_dir: "Glob",
+};
+
+/** 將 Antigravity 工具名正規化為 ZCode 標準工具名（未命中表則原樣回傳）。 */
+export function mapAgyToolToZcode(agyToolName) {
+  if (typeof agyToolName !== "string" || !agyToolName) return agyToolName;
+  const key = agyToolName.toLowerCase();
+  return Object.prototype.hasOwnProperty.call(AGY_TO_ZCODE_TOOL, key) ? AGY_TO_ZCODE_TOOL[key] : agyToolName;
+}
+
+/**
+ * 從 Antigravity transcript.jsonl 讀取最後一筆有文字內容的助手回覆（Stop 事件無 lastAssistantMessage 時使用）。
+ * 若該筆記錄被標記 truncated_fields 含 content，嘗試同目錄 transcript_full.jsonl 回補。
+ */
+export function extractLastAssistantMessageFromTranscript(transcriptPath) {
+  if (typeof transcriptPath !== "string" || !transcriptPath || !existsSync(transcriptPath)) return "";
+  try {
+    const raw = readFileSync(transcriptPath, "utf-8");
+    const lines = raw.split(/\r?\n/);
+    let matched = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!entry || typeof entry !== "object") continue;
+      const isAssistant =
+        entry.type === "PLANNER_RESPONSE" ||
+        entry.role === "assistant" ||
+        (entry.source === "MODEL" && entry.type !== "GENERIC");
+      if (!isAssistant) continue;
+      if (typeof entry.content === "string" && entry.content.trim()) {
+        matched = entry;
+        break;
+      }
+    }
+    if (!matched) return "";
+    if (Array.isArray(matched.truncated_fields) && matched.truncated_fields.includes("content")) {
+      const fullPath = join(dirname(transcriptPath), "transcript_full.jsonl");
+      if (existsSync(fullPath)) {
+        try {
+          const fullLines = readFileSync(fullPath, "utf-8").split(/\r?\n/);
+          for (let i = fullLines.length - 1; i >= 0; i--) {
+            const fl = fullLines[i].trim();
+            if (!fl) continue;
+            try {
+              const fe = JSON.parse(fl);
+              if (fe && fe.step_index === matched.step_index && typeof fe.content === "string" && fe.content.trim()) {
+                return fe.content;
+              }
+            } catch {}
+          }
+        } catch {}
+      }
+    }
+    return matched.content;
+  } catch {
+    return "";
+  }
+}
 
 /** 將 Antigravity camelCase stdin 轉成 ZCode 鉤子可讀格式（保留原欄位並補齊 snake_case 別名）。 */
 export function buildZcodePayload(agyPayload, fallbackEvent = "SessionStart") {
@@ -22,8 +124,22 @@ export function buildZcodePayload(agyPayload, fallbackEvent = "SessionStart") {
   if (p.continuationActive === true && out.stop_hook_active === undefined) {
     out.stop_hook_active = true;
   }
+  if (
+    eventName === "Stop" &&
+    !out.last_assistant_message &&
+    !out.lastAssistantMessage &&
+    typeof p.transcriptPath === "string"
+  ) {
+    const extracted = extractLastAssistantMessageFromTranscript(p.transcriptPath);
+    if (extracted) {
+      out.last_assistant_message = extracted;
+      out.lastAssistantMessage = extracted;
+    }
+  }
   if (p.toolCall && typeof p.toolCall === "object") {
-    out.tool_name = p.toolCall.name;
+    const rawToolName = p.toolCall.name;
+    out.raw_tool_name = rawToolName;
+    out.tool_name = mapAgyToolToZcode(rawToolName);
     const rawArgs = p.toolCall.args && typeof p.toolCall.args === "object" ? p.toolCall.args : {};
     const toolInput = { ...rawArgs };
     // Antigravity 工具參數多採 PascalCase，補齊 ZCode 守衛規則慣用的 snake_case 別名

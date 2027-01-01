@@ -9,6 +9,9 @@ export const geminiCliAdapter = createSkillsAdapter({
   defaultConfigRel: [".gemini"],
   envKeys: ["GEMINI_CLI_HOME"],
   jsonConfigFile: "settings.json",
+  // ~/.gemini 與 Antigravity 共用，不可單憑目錄存在判定已裝 Gemini CLI；需存在 settings.json 或 PATH 上有 gemini
+  installMarkerFiles: ["settings.json"],
+  installCliNames: ["gemini"],
   capabilities: {
     plugins: true,
     hookEvents: ["SessionStart", "BeforeTool", "AfterTool"],

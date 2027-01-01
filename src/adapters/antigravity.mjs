@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { hashDirectory, hashFileMap, walkRelativeFiles } from "../core/hash.mjs";
 import { planSkillAction } from "../core/planner.mjs";
+import { ZCODE_TO_AGY_TOOLS } from "../shims/antigravity-hook.mjs";
 
 const ZCODE_ML_LOCATOR_RE =
   /ML=\$\(node -e "[^"]*installed_plugins\.json[^"]*"\)\/hooks\/lib\/project\.mjs/g;
@@ -13,16 +14,6 @@ const ZCODE_SF_LOCATOR_RE =
   /SF=\$\(node -e "[^"]*installed_plugins\.json[^"]*"\)/g;
 
 const SUBAGENT_NAMES = ["implementer", "researcher", "spec-reviewer", "standards-reviewer"];
-
-const AGY_TOOL_MAP = {
-  Read: "read_file",
-  Edit: "edit_file",
-  Write: "write_file",
-  Bash: "run_command",
-  WebSearch: "search_web",
-  WebFetch: "search_web",
-  Skill: null,
-};
 
 function mlLocatorForScope(scope) {
   if (scope === "project") {
@@ -184,6 +175,12 @@ function buildProjectGuardrailsFiles(repoRoot, scope) {
       "Manage per-project guardrails.json (init, check, or append context/tool rules) in .agents/guardrails.json (Antigravity skill adapted from /guardrails).",
     commandMd: guardCmd,
     scope,
+    extraTransform: (text) =>
+      [
+        "> **Antigravity 工具名說明**：本插件的 `antigravity-hook.mjs` shim 會自動將 Antigravity 工具名（`run_command` / `write_file` / `edit_file` / `read_file` / `search_web` 等）正規化為標準規則工具名（`Bash` / `Write` / `Edit` / `Read` / `WebSearch`），並保留原名一併比對；因此 `.agents/guardrails.json` 的 `rules[].tool` 寫標準名（如 `Bash`、`Bash|Write`）或宿主原名（如 `run_command`）皆可生效。",
+        "",
+        text,
+      ].join("\n"),
   });
 
   return { version: manifest.version, files, sourceDir: srcRoot };
@@ -222,12 +219,63 @@ function buildSkillForgeFiles(repoRoot, scope) {
 
   copyHooksAndShim(files, srcRoot, repoRoot);
 
+  // S1 + B2：僅於 Antigravity 渲染態覆寫 skill-forge 鉤子落點（D-SK1：.agents/skills）與啟動語意，不動 ZCode 共用來源檔
+  if (files["hooks/lib/project.mjs"]) {
+    files["hooks/lib/project.mjs"] = Buffer.from(
+      files["hooks/lib/project.mjs"]
+        .toString("utf-8")
+        .replace(/join\(root,\s*"\.zcode",\s*"skills"\)/g, 'join(root, ".agents", "skills")')
+        .replace(/join\(homedir\(\),\s*"\.zcode",\s*"skills"\)/g, 'join(homedir(), ".agents", "skills")'),
+      "utf-8",
+    );
+  }
+  if (files["hooks/session-skill-rules.mjs"]) {
+    files["hooks/session-skill-rules.mjs"] = Buffer.from(
+      files["hooks/session-skill-rules.mjs"]
+        .toString("utf-8")
+        .replace(/"~\/\.zcode\/skills"/g, '"~/.agents/skills"')
+        .replace(
+          "[skill-forge] 上下文已被压缩，重新载入 skill 沉淀规则：",
+          "[skill-forge] 新会话载入 skill 沉淀规则：",
+        ),
+      "utf-8",
+    );
+  }
+  if (files["hooks/stop-skill-nudge.mjs"]) {
+    files["hooks/stop-skill-nudge.mjs"] = Buffer.from(
+      files["hooks/stop-skill-nudge.mjs"]
+        .toString("utf-8")
+        .replace(
+          /\/SKILL\\\.md\|\\\.zcode\[\\\\\/\]\(\?:skills\|commands\)\|/g,
+          "/SKILL\\.md|\\.(?:agents|zcode)[\\\\/](?:skills|commands)|",
+        )
+        .replace(
+          /const commandsDirForMsg = join\(target\.root,\s*"\.zcode",\s*"commands"\)\.replace\(\/\\\\\/g,\s*"\/"\);/,
+          'const commandsDirForMsg = join(target.root, ".agents", "skills").replace(/\\\\/g, "/");',
+        )
+        .replace(/~\/\.zcode\/skills\//g, "~/.agents/skills/")
+        .replace(
+          /若这条东西只会在用户明确下令时才跑（多步、有副作用），改写成命令 `"\s*\+\s*\n\s*commandsDirForMsg\s*\+\s*"\/<kebab-name>\.md` —— 命令只能人调，不占 skill 清单预算。/,
+          '若这条东西只会在用户明确下令时才跑（多步、有副作用），仍写入 `" + commandsDirForMsg + "/<kebab-name>/SKILL.md` 并在 frontmatter 注明仅手动触发。',
+        ),
+      "utf-8",
+    );
+  }
+
   const scriptsDir = join(srcRoot, "scripts");
   if (existsSync(scriptsDir)) {
     for (const rel of walkRelativeFiles(scriptsDir)) {
       files[`scripts/${rel}`] = readFileSync(join(scriptsDir, ...rel.split("/")));
     }
   }
+
+  const adaptSkillForgeDoc = (text) =>
+    text
+      .replace(/~\/\.zcode\/skills\/?/g, (m) => (m.endsWith("/") ? "~/.agents/skills/" : "~/.agents/skills"))
+      .replace(/\.zcode\/skills\/?/g, (m) => (m.endsWith("/") ? ".agents/skills/" : ".agents/skills"))
+      .replace(/\.zcode\/commands\/<name>\.md/g, ".agents/skills/<name>/SKILL.md（Antigravity 无自定义斜杠命令，改写为手动触发 skill）")
+      .replace(/\.zcode\/commands\/?/g, ".agents/skills/")
+      .replace(/~\/\.zcode\/cli\/config\.json/g, "~/.gemini/config/config.json（ZCode 专用预算配置项在 Antigravity 不适用）");
 
   const forgeCmd = readFileSync(join(srcRoot, "commands", "skill-forge.md"), "utf-8");
   const auditCmd = readFileSync(join(srcRoot, "commands", "skill-audit.md"), "utf-8");
@@ -242,7 +290,7 @@ function buildSkillForgeFiles(repoRoot, scope) {
       [
         "> **落點對齊（D-SK1）**：沉澱技能以專案級 `<projectRoot>/.agents/skills/<skill-name>/SKILL.md` 為主落點、全局 `~/.agents/skills/<skill-name>/SKILL.md` 為輔（單層扁平，`SKILL.md` 必為實體檔案）。",
         "",
-        text,
+        adaptSkillForgeDoc(text),
       ].join("\n"),
   });
 
@@ -252,6 +300,7 @@ function buildSkillForgeFiles(repoRoot, scope) {
       "Audit skill library metadata budget, spec compliance, overlap, and description quality (Antigravity skill adapted from /skill-audit).",
     commandMd: auditCmd,
     scope,
+    extraTransform: adaptSkillForgeDoc,
   });
 
   return { version: manifest.version, files, sourceDir: srcRoot };
@@ -263,6 +312,7 @@ function parseSubagentSource(raw) {
   let name = "";
   let description = "";
   const tools = [];
+  const droppedFields = [];
   let inTools = false;
   for (const line of lines) {
     if (/^\s*-\s+(.+)$/.test(line) && inTools) {
@@ -282,9 +332,27 @@ function parseSubagentSource(raw) {
     }
     if (/^tools:\s*$/.test(line)) {
       inTools = true;
+      continue;
+    }
+    const mOther = /^([A-Za-z0-9_-]+):\s*/.exec(line);
+    if (mOther) {
+      droppedFields.push(mOther[1]);
     }
   }
-  return { name, description, tools, body };
+  return { name, description, tools, droppedFields, body };
+}
+
+function adaptSubagentBodyForAntigravity(body) {
+  return body
+    .replace(
+      /调\s*\*\*Skill 工具\*\*加载\s*`([^`]+)`/g,
+      "用 `read_file` 读取 `$1` 技能的 `SKILL.md`",
+    )
+    .replace(
+      /调\s*Skill\s*工具加载\s*`([^`]+)`/g,
+      "用 `read_file` 读取 `$1` 技能的 `SKILL.md`",
+    )
+    .replace(/\bBash\s*(只用来跑)/g, "`run_command` $1");
 }
 
 function buildSubagentPluginFiles(repoRoot, subagentName) {
@@ -295,12 +363,30 @@ function buildSubagentPluginFiles(repoRoot, subagentName) {
 
   const mappedTools = [];
   const seenTools = new Set();
+  const degraded = [];
   for (const t of parsed.tools) {
-    const mapped = Object.prototype.hasOwnProperty.call(AGY_TOOL_MAP, t) ? AGY_TOOL_MAP[t] : t;
-    if (mapped && !seenTools.has(mapped)) {
-      seenTools.add(mapped);
-      mappedTools.push(mapped);
+    if (Object.prototype.hasOwnProperty.call(ZCODE_TO_AGY_TOOLS, t)) {
+      const mapped = ZCODE_TO_AGY_TOOLS[t];
+      if (!mapped || mapped.length === 0) {
+        degraded.push(`tools:${t} dropped (no Antigravity equivalent)`);
+        continue;
+      }
+      if (t === "WebFetch") {
+        degraded.push(`tools:${t} -> ${mapped.join("+")}`);
+      }
+      for (const m of mapped) {
+        if (!seenTools.has(m)) {
+          seenTools.add(m);
+          mappedTools.push(m);
+        }
+      }
+    } else if (t && !seenTools.has(t)) {
+      seenTools.add(t);
+      mappedTools.push(t);
     }
+  }
+  for (const f of parsed.droppedFields) {
+    degraded.push(`frontmatter:${f} dropped`);
   }
 
   const fmLines = [
@@ -313,9 +399,11 @@ function buildSubagentPluginFiles(repoRoot, subagentName) {
     for (const t of mappedTools) fmLines.push(`  - ${t}`);
   }
   fmLines.push("subagent: true");
+  fmLines.push("mainAgent: false");
   fmLines.push("---");
 
-  const agentMd = `${fmLines.join("\n")}\n\n${parsed.body.trim()}\n`;
+  const adaptedBody = adaptSubagentBodyForAntigravity(parsed.body).trim();
+  const agentMd = `${fmLines.join("\n")}\n\n${adaptedBody}\n`;
   const pluginJson = `${JSON.stringify(
     {
       name: `siltloop-agent-${name}`,
@@ -335,6 +423,7 @@ function buildSubagentPluginFiles(repoRoot, subagentName) {
     name,
     version: "1.0.0",
     files,
+    degraded,
     sourceSha256: hashFileMap({ [`${subagentName}.md`]: raw }),
     renderedSha256: hashFileMap(files),
   };
@@ -539,7 +628,11 @@ export const antigravityAdapter = {
         sourceSha256: hashDirectory(built.sourceDir),
         renderedSha256: hashFileMap(built.files),
         files: built.files,
-        degraded: ["commands:/skill-forge -> skill:skill-forge", "commands:/skill-audit -> skill:skill-audit"],
+        degraded: [
+          "commands:/skill-forge -> skill:skill-forge",
+          "commands:/skill-audit -> skill:skill-audit",
+          "hooks:SessionStart matcher(compact|clear) ignored by Antigravity (fires on startup)",
+        ],
       });
     }
 
@@ -577,7 +670,7 @@ export const antigravityAdapter = {
         sourceSha256: built.sourceSha256,
         renderedSha256: built.renderedSha256,
         files: built.files,
-        degraded: [],
+        degraded: built.degraded,
       });
     }
 
@@ -626,8 +719,15 @@ export const antigravityAdapter = {
         try {
           JSON.parse(readFileSync(pj, "utf-8"));
           const md = readFileSync(am, "utf-8");
-          if (!/^---\r?\n[\s\S]*?\bsubagent:\s*true\b[\s\S]*?\r?\n---/.test(md)) {
-            checks.push({ severity: "FAIL", subject: e.id, message: `agents/${e.name}.md 缺少 subagent: true 前言宣告` });
+          if (
+            !/^---\r?\n[\s\S]*?\bsubagent:\s*true\b[\s\S]*?\r?\n---/.test(md) ||
+            !/^---\r?\n[\s\S]*?\bmainAgent:\s*false\b[\s\S]*?\r?\n---/.test(md)
+          ) {
+            checks.push({
+              severity: "FAIL",
+              subject: e.id,
+              message: `agents/${e.name}.md 缺少 subagent: true 或 mainAgent: false 前言宣告`,
+            });
           } else {
             checks.push({ severity: "PASS", subject: e.id, message: `Antigravity subagent 插件契約合法（agents/${e.name}.md）` });
           }

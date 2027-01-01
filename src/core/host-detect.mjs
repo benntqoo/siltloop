@@ -6,7 +6,7 @@ export const HOST_PROCESS_SIGNATURES = {
   antigravity: [/\bantigravity(?:\.exe)?\b/i],
   codex: [/\bcodex(?:\.exe)?\b/i],
   opencode: [/\bopencode(?:\.exe)?\b/i],
-  "gemini-cli": [/\bgemini(?:\.exe)?\b/i],
+  "gemini-cli": [], // Gemini CLI 跑在 node 進程下；Gemini.exe 是 D-SK2 排除的消費版桌面 App，避免假陽性回 unknown
   workbuddy: [/\bworkbuddy(?:\.exe)?\b/i],
 };
 
