@@ -188,8 +188,8 @@ export function defaultAppDir() {
  * group：`user` 用户级 / `workspace` 项目级 / `plugin` 从市场安装的插件 / `builtin` 应用自带（上限）。
  * 前三组能算准，合起来是「可确定」部分；第四组按上限报。
  */
-export function collectSkills({ home = homedir(), root = process.cwd(), appDir = defaultAppDir() } = {}) {
-  const cli = join(home, ".zcode", "cli");
+export function collectSkills({ home = homedir(), root = process.cwd(), appDir = defaultAppDir(), cliDir = null } = {}) {
+  const cli = cliDir ? resolve(cliDir) : join(home, ".zcode", "cli");
   const config = readJson(join(cli, "config.json")) ?? {};
   const declared = Number(config?.skills?.metadataBudget);
   const budget = Number.isFinite(declared) && declared > 0 ? declared : DEFAULT_BUDGET;
@@ -229,12 +229,15 @@ export function collectSkills({ home = homedir(), root = process.cwd(), appDir =
   // 用户级在前：同名时用户级胜出（ZCode：first same-named skill wins，user scope has priority）。
   // 工作区落在用户目录里时（向上找不到项目标记，或标记就在 home），项目级与用户级是同一批目录 —— 不另计。
   const target = resolveSkillTarget(root);
-  const bases = [[home, "user"]];
-  if (target.isUserLevel) notes.push("工作区落在用户目录里，项目级与用户级是同一批目录，不另计");
-  else bases.push([target.root, "workspace"]);
-  for (const [base, group] of bases) {
+  const userNativeSkillsDir = cliDir ? join(dirname(cli), "skills") : join(home, ".zcode", "skills");
+  for (const dir of [userNativeSkillsDir, join(home, ".agents", "skills")]) {
+    for (const file of skillFilesIn(dir)) add("user", file);
+  }
+  if (target.isUserLevel) {
+    notes.push("工作区落在用户目录里，项目级与用户级是同一批目录，不另计");
+  } else {
     for (const rel of [".zcode/skills", ".agents/skills"]) {
-      for (const file of skillFilesIn(join(base, rel))) add(group, file);
+      for (const file of skillFilesIn(join(target.root, rel))) add("workspace", file);
     }
   }
   const firstByName = new Map();

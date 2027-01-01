@@ -21,6 +21,7 @@ const VALUE_FLAGS = new Set([
   "--root",
   "--home",
   "--config-root",
+  "--app-dir",
   "--lock",
 ]);
 
@@ -37,6 +38,7 @@ export function parseCliArgs(argv) {
     home: homedir(),
     homeExplicit: false,
     configRoot: null,
+    appDir: null,
     lock: null,
     dryRun: false,
     fixDryRun: false,
@@ -77,6 +79,7 @@ export function parseCliArgs(argv) {
         opts.home = resolve(val);
         opts.homeExplicit = true;
       } else if (a === "--config-root") opts.configRoot = resolve(val);
+      else if (a === "--app-dir") opts.appDir = resolve(val);
       else if (a === "--lock") opts.lock = resolve(val);
       continue;
     }
@@ -109,7 +112,13 @@ export function runCli(argv, { repoRoot = REPO_ROOT } = {}) {
   if (opts.error) return { exitCode: 2, payload: { error: opts.error } };
 
   const lockPath = opts.lock ?? defaultLockPath({ scope: opts.scope, homeDir: opts.home, projectRoot: opts.root });
-  const envOpts = { homeDir: opts.home, homeExplicit: opts.homeExplicit, configRoot: opts.configRoot, projectRoot: opts.root };
+  const envOpts = {
+    homeDir: opts.home,
+    homeExplicit: opts.homeExplicit,
+    configRoot: opts.configRoot,
+    appDir: opts.appDir,
+    projectRoot: opts.root,
+  };
 
   if (opts.cmd === "list") {
     const detected = [...ADAPTERS.values()].map((a) => {
@@ -250,7 +259,8 @@ function printHuman(res) {
           ? ` host=running(${h.hostRunning.processes.join(",")})`
           : ` host=${h.hostRunning.status}`
         : "";
-      console.log(`[${h.id}] installed=${h.installed} root=${h.configRoot}${from}${hostInfo}`);
+      const linkInfo = h.isLink ? ` [link → ${h.resolvedConfigRoot ?? "broken"}]` : "";
+      console.log(`[${h.id}] installed=${h.installed} root=${h.configRoot}${linkInfo}${from}${hostInfo}`);
       for (const c of h.components) {
         console.log(`  - ${c.kind}:${c.name}@${c.version} (${c.mode})${c.degraded.length ? ` [DEGRADED: ${c.degraded.join("; ")}]` : ""}`);
       }

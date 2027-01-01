@@ -2,11 +2,11 @@
 // 依據 docs/spec/adapter-skills-spec.md §2 & §3.2、docs/research/subagent-hook-support.md §1/§2/§4.3。
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { collectSkills, DEFAULT_BUDGET } from "../../plugins/skill-forge/scripts/skill-budget.mjs";
 import { compareAgentDefinition, mergeLocalAgentSettings, portableAgent } from "../core/agent-def.mjs";
-import { isLink } from "../core/fs-ops.mjs";
-import { hashFileMap } from "../core/hash.mjs";
+import { inspectConfigRoot, isLink } from "../core/fs-ops.mjs";
+import { hashFileMap, walkRelativeFiles } from "../core/hash.mjs";
 import { planSkillAction, resolveSkillTargetDir } from "../core/planner.mjs";
 import { STANDARD_SKILLS } from "./skills-adapter.mjs";
 
@@ -42,7 +42,9 @@ export function checkZcodeMetadataBudget({
   configJsonPath,
   homeDir = homedir(),
   projectRoot = process.cwd(),
-  appDir = "",
+  cliDir = null,
+  appDir = undefined,
+  env = process.env,
 }) {
   const checks = [];
   let effectiveBudget = DEFAULT_BUDGET;
@@ -87,37 +89,101 @@ export function checkZcodeMetadataBudget({
     }
   }
 
-  const usage = collectSkills({ home: homeDir, root: projectRoot ?? process.cwd(), appDir });
+  const effectiveCliDir = cliDir ?? dirname(configJsonPath);
+  const effectiveAppDir =
+    appDir !== undefined && appDir !== null ? appDir : env?.ZCODE_WINDOWS_APP_INSTALL_DIR || "";
+  const appDirFound = Boolean(effectiveAppDir && existsSync(effectiveAppDir));
+
+  const usage = collectSkills({
+    home: homeDir,
+    root: projectRoot ?? process.cwd(),
+    appDir: effectiveAppDir,
+    cliDir: effectiveCliDir,
+  });
   const total = usage.total;
   const ratio = effectiveBudget > 0 ? total / effectiveBudget : 0;
   const pct = Math.round(ratio * 100);
+
+  let selfCheckNote = "";
+  if (usage.hostSkillRoots != null) {
+    const diff = usage.scriptSkillRoots - usage.hostSkillRoots;
+    const diffDesc =
+      diff > 0
+        ? `（多計 ${diff} 個未啟用根）`
+        : diff < 0
+          ? `（少計 ${-diff} 個根）`
+          : "（一致）";
+    selfCheckNote = `；自檢：宿主記錄 ${usage.hostSkillRoots} 個帶 skill 外掛根，腳本計 ${usage.scriptSkillRoots} 個${diffDesc}`;
+  }
+  const missingAppNote = appDirFound
+    ? ""
+    : "；未找到 ZCode 應用安裝目錄，內建技能未計入（請設 ZCODE_WINDOWS_APP_INSTALL_DIR 或傳 --app-dir）";
 
   if (total > effectiveBudget) {
     checks.push({
       severity: "WARN",
       subject: "zcode:metadataBudget",
-      message: `skill 清單估算用量 ${total} / ${effectiveBudget} 字符（${pct}%）已超出 skills.metadataBudget 上限，整份清單將降級為僅含名稱；請停用閒置技能或於 ~/.zcode/cli/config.json 調高正數 skills.metadataBudget`,
+      message: `skill 清單估算用量 ${total} / ${effectiveBudget} 字符（${pct}%；可確定 ${usage.certain.count} 條＋內建 ${usage.builtin.count} 條）已超出 skills.metadataBudget 上限，整份清單將降級為僅含名稱；請停用閒置技能或於 ${configJsonPath} 調高正數 skills.metadataBudget${missingAppNote}${selfCheckNote}`,
     });
   } else if (ratio >= BUDGET_WARN_RATIO) {
     checks.push({
       severity: "WARN",
       subject: "zcode:metadataBudget",
-      message: `skill 清單估算用量 ${total} / ${effectiveBudget} 字符（${pct}%）已達 85% 警戒線，接近 skills.metadataBudget 上限`,
+      message: `skill 清單估算用量 ${total} / ${effectiveBudget} 字符（${pct}%；可確定 ${usage.certain.count} 條＋內建 ${usage.builtin.count} 條）已達 85% 警戒線，接近 skills.metadataBudget 上限${missingAppNote}${selfCheckNote}`,
+    });
+  } else if (!appDirFound) {
+    checks.push({
+      severity: "WARN",
+      subject: "zcode:metadataBudget",
+      message: `skills.metadataBudget 僅計可確定技能（估算 ${total} / ${effectiveBudget} 字符，${pct}%；共 ${usage.certain.count} 條可確定技能）${missingAppNote}${selfCheckNote}`,
     });
   } else {
     checks.push({
       severity: "PASS",
       subject: "zcode:metadataBudget",
-      message: `skills.metadataBudget 用量健康（估算 ${total} / ${effectiveBudget} 字符，${pct}%；共 ${usage.certain.count} 條可確定技能）`,
+      message: `skills.metadataBudget 用量健康（估算 ${total} / ${effectiveBudget} 字符，${pct}%；可確定 ${usage.certain.count} 條＋內建 ${usage.builtin.count} 條）${selfCheckNote}`,
     });
   }
 
   return { checks, config: configObj };
 }
 
+/** 唯讀逐位元組比對安裝快取與倉內來源目錄（不寫入任何檔案）。 */
+function comparePluginTreesByteByByte(repoPluginDir, installDir) {
+  const repoFiles = new Set(walkRelativeFiles(repoPluginDir));
+  const instFiles = new Set(walkRelativeFiles(installDir));
+  let same = 0;
+  let diffContent = 0;
+  let diffEol = 0;
+  let missing = 0;
+  let extra = 0;
+
+  for (const rel of repoFiles) {
+    if (!instFiles.has(rel)) {
+      missing += 1;
+      continue;
+    }
+    const repoBuf = readFileSync(join(repoPluginDir, ...rel.split("/")));
+    const instBuf = readFileSync(join(installDir, ...rel.split("/")));
+    if (repoBuf.equals(instBuf)) {
+      same += 1;
+    } else {
+      const repoLf = repoBuf.toString("utf-8").replace(/\r\n/g, "\n");
+      const instLf = instBuf.toString("utf-8").replace(/\r\n/g, "\n");
+      if (repoLf === instLf) diffEol += 1;
+      else diffContent += 1;
+    }
+  }
+  for (const rel of instFiles) {
+    if (!repoFiles.has(rel)) extra += 1;
+  }
+  const totalDiff = diffContent + diffEol + missing + extra;
+  return { same, diffContent, diffEol, missing, extra, totalDiff };
+}
+
 /**
- * 唯讀對帳 ZCode GUI marketplace 插件狀態（installed_plugins.json 與 config.json 的 enabledPlugins）。
- * 嚴守「不碰 cache」原則：僅讀取註冊表與 manifest 欄位，絕不寫入或修改 plugins/cache/。
+ * 唯讀對帳 ZCode GUI marketplace 插件狀態（installed_plugins.json 與 config.json 的 enabledPlugins，並與倉內來源逐位元組比對）。
+ * 嚴守「不碰 cache」原則：僅讀取註冊表與快取檔案，絕不寫入或修改 plugins/cache/。
  */
 export function reconcileZcodeMarketplace({ cliDir, config = null, repoRoot = null }) {
   const checks = [];
@@ -148,8 +214,9 @@ export function reconcileZcodeMarketplace({ cliDir, config = null, repoRoot = nu
   for (const pluginName of MARKETPLACE_PLUGINS) {
     const subject = `zcode:marketplace:${pluginName}`;
     let repoVersion = null;
-    if (repoRoot) {
-      const repoManifest = readJsonSafe(join(repoRoot, "plugins", pluginName, ".zcode-plugin", "plugin.json"));
+    const repoPluginDir = repoRoot ? join(repoRoot, "plugins", pluginName) : null;
+    if (repoPluginDir) {
+      const repoManifest = readJsonSafe(join(repoPluginDir, ".zcode-plugin", "plugin.json"));
       if (repoManifest.exists && repoManifest.data?.version) {
         repoVersion = String(repoManifest.data.version);
       }
@@ -195,7 +262,30 @@ export function reconcileZcodeMarketplace({ cliDir, config = null, repoRoot = nu
       checks.push({
         severity: "WARN",
         subject,
-        message: `GUI marketplace 插件 ${pluginName} 版本落差（已裝 ${installedVer} vs 倉內 ${repoVersion}），請於 ZCode GUI 市場更新（siltloop 不碰 cache）`,
+        message: `GUI marketplace 插件 ${pluginName} 版本落差（已裝 ${installedVer} vs 倉內 ${repoVersion}），請於 ZCode GUI 市場確認同步（siltloop 不碰 cache）`,
+      });
+      continue;
+    }
+
+    if (repoPluginDir && existsSync(repoPluginDir)) {
+      const cmp = comparePluginTreesByteByByte(repoPluginDir, row.installPath);
+      if (cmp.totalDiff > 0) {
+        const parts = [];
+        if (cmp.diffContent > 0) parts.push(`內容不同 ${cmp.diffContent}`);
+        if (cmp.diffEol > 0) parts.push(`僅換行不同 ${cmp.diffEol}`);
+        if (cmp.missing > 0) parts.push(`快取缺少 ${cmp.missing}`);
+        if (cmp.extra > 0) parts.push(`快取多出 ${cmp.extra}`);
+        checks.push({
+          severity: "WARN",
+          subject,
+          message: `GUI marketplace 插件 ${pluginName}${installedVer ? `@${installedVer}` : ""} 版本一致但安裝快取與倉內來源有差異（共 ${cmp.totalDiff} 檔不同：${parts.join("、")}；siltloop 唯讀對帳不碰 cache）`,
+        });
+        continue;
+      }
+      checks.push({
+        severity: "PASS",
+        subject,
+        message: `GUI marketplace 對帳一致（${pluginName}${installedVer ? `@${installedVer}` : ""}，${cmp.same} 檔逐位元組相同，已啟用，未動 cache）`,
       });
       continue;
     }
@@ -203,7 +293,7 @@ export function reconcileZcodeMarketplace({ cliDir, config = null, repoRoot = nu
     checks.push({
       severity: "PASS",
       subject,
-      message: `GUI marketplace 對帳一致（${pluginName}${installedVer ? `@${installedVer}` : ""}，已啟用，未動 cache）`,
+      message: `GUI marketplace 註冊表與安裝路徑正常（${pluginName}${installedVer ? `@${installedVer}` : ""}，未對照倉內來源，已啟用，未動 cache）`,
     });
   }
 
@@ -256,7 +346,8 @@ export const zcodeAdapter = {
     let selectedRoot = null;
     let resolvedFrom = null;
 
-    // 優先序：1. --config-root > 2. 顯式 --home > 3. 環境變數（僅存在時採用）> 4. 預設家目錄 > 5. default_home_missing
+    // 優先序：1. --config-root > 2. 顯式 --home > 3. 預設家目錄 > 4. default_home_missing
+    // （依宿主程式包實測：ZCode 不以 ZCODE_HOME / ZCODE_CONFIG_DIR 覆寫設定根，改以 ZCODE_STORAGE_DIR 覆寫 storage.dir）
     if (configRoot) {
       const p = resolve(configRoot);
       const exists = existsSync(p);
@@ -272,27 +363,6 @@ export const zcodeAdapter = {
       probeTrace.push({ source: "cli_home", path: defaultConfig, exists: defaultExists, selected: true });
       selectedRoot = defaultConfig;
       resolvedFrom = "cli_home";
-    }
-
-    for (const key of ["ZCODE_HOME", "ZCODE_CONFIG_DIR"]) {
-      const val = env?.[key];
-      if (!val) continue;
-      const p = resolve(val);
-      const exists = existsSync(p);
-      const selected = !selectedRoot && exists;
-      probeTrace.push({
-        source: "env",
-        key,
-        path: p,
-        exists,
-        selected,
-        ...(!exists ? { note: "env path does not exist, falling back to default_home" } : {}),
-      });
-      if (selected) {
-        selectedRoot = p;
-        resolvedFrom = "env";
-      }
-      break;
     }
 
     if (!homeExplicit) {
@@ -312,11 +382,24 @@ export const zcodeAdapter = {
     const cliDir = join(selectedRoot, "cli");
     const configJson = join(cliDir, "config.json");
     const cfgLoaded = readJsonSafe(configJson);
+    const envStorageDir =
+      typeof env?.ZCODE_STORAGE_DIR === "string" && env.ZCODE_STORAGE_DIR.trim()
+        ? expandHome(env.ZCODE_STORAGE_DIR, homeDir)
+        : null;
+    if (envStorageDir) {
+      probeTrace.push({
+        source: "env",
+        key: "ZCODE_STORAGE_DIR",
+        path: envStorageDir,
+        exists: existsSync(envStorageDir),
+        selected: true,
+      });
+    }
     const configuredStorageDir =
       cfgLoaded.exists && cfgLoaded.data && typeof cfgLoaded.data?.storage?.dir === "string"
         ? expandHome(cfgLoaded.data.storage.dir, homeDir)
         : null;
-    const agentsBase = configuredStorageDir ?? selectedRoot;
+    const agentsBase = envStorageDir ?? configuredStorageDir ?? selectedRoot;
     const agentsDir = join(agentsBase, "agents");
 
     const userSkillsPath = resolveSkillTargetDir({
@@ -359,11 +442,15 @@ export const zcodeAdapter = {
       selected: false,
     });
 
-    const installed = existsSync(selectedRoot);
+    const rootInfo = inspectConfigRoot(selectedRoot);
+    const installed = rootInfo.exists;
     return {
       id: "zcode",
       installed,
+      installState: rootInfo.installState,
       configRoot: selectedRoot,
+      resolvedConfigRoot: rootInfo.resolvedConfigRoot,
+      isLink: rootInfo.isLink,
       resolvedFrom,
       cliDir,
       pluginsDir: join(cliDir, "plugins"),
@@ -447,17 +534,28 @@ export const zcodeAdapter = {
   },
 
   checkContract(
-    { repoRoot = null, homeDir = homedir(), homeExplicit = false, configRoot = null, env = process.env, projectRoot = process.cwd() } = {},
+    {
+      repoRoot = null,
+      homeDir = homedir(),
+      homeExplicit = false,
+      configRoot = null,
+      appDir = undefined,
+      env = process.env,
+      projectRoot = process.cwd(),
+    } = {},
     entries = [],
   ) {
     const det = this.detect({ homeDir, homeExplicit, configRoot, env, projectRoot });
     const checks = [];
 
-    // 1. config.json 合法性與 skills.metadataBudget 檢查
+    // 1. config.json 合法性與 skills.metadataBudget 檢查（S2/S5：共用偵測到的 cliDir 與有效 appDir）
     const budgetRes = checkZcodeMetadataBudget({
       configJsonPath: det.configJson,
       homeDir,
       projectRoot,
+      cliDir: det.cliDir,
+      appDir,
+      env,
     });
     checks.push(...budgetRes.checks);
 

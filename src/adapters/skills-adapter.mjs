@@ -3,7 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { isLink } from "../core/fs-ops.mjs";
+import { inspectConfigRoot, isLink } from "../core/fs-ops.mjs";
 import { planSkillAction, resolveSkillTargetDir } from "../core/planner.mjs";
 
 export const STANDARD_SKILLS = [
@@ -144,6 +144,7 @@ export function createSkillsAdapter({
         });
       }
 
+      const rootInfo = inspectConfigRoot(selectedRoot);
       let installed;
       if ((installMarkerFiles && installMarkerFiles.length > 0) || (installCliNames && installCliNames.length > 0)) {
         let markerFound = false;
@@ -167,12 +168,17 @@ export function createSkillsAdapter({
         }
         installed = markerFound || cliFound;
       } else {
-        installed = existsSync(selectedRoot);
+        installed = rootInfo.exists;
       }
+      const installState =
+        rootInfo.installState === "broken_link" ? "broken_link" : installed ? "installed" : "not_installed";
       return {
         id,
         installed,
+        installState,
         configRoot: selectedRoot,
+        resolvedConfigRoot: rootInfo.resolvedConfigRoot,
+        isLink: rootInfo.isLink,
         resolvedFrom,
         pluginsDir: null,
         skillsDir: userSkillsPath,

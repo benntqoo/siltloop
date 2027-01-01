@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { inspectConfigRoot } from "../core/fs-ops.mjs";
 import { hashDirectory, hashFileMap, walkRelativeFiles } from "../core/hash.mjs";
 import { planSkillAction } from "../core/planner.mjs";
 import { ZCODE_TO_AGY_TOOLS } from "../shims/antigravity-hook.mjs";
@@ -535,7 +536,10 @@ export const antigravityAdapter = {
       resolvedFrom = "default_home_missing";
     }
 
-    const installed = existsSync(selectedRoot) || (!configRoot && fallbackExists);
+    const rootInfo = inspectConfigRoot(selectedRoot);
+    const installed = rootInfo.exists || (!configRoot && fallbackExists);
+    const installState =
+      rootInfo.installState === "broken_link" ? "broken_link" : installed ? "installed" : "not_installed";
     const projectSkillsPath = projectRoot ? join(projectRoot, ".agents", "skills") : null;
     if (projectSkillsPath) {
       probeTrace.push({
@@ -549,7 +553,10 @@ export const antigravityAdapter = {
     return {
       id: "antigravity",
       installed,
+      installState,
       configRoot: selectedRoot,
+      resolvedConfigRoot: rootInfo.resolvedConfigRoot,
+      isLink: rootInfo.isLink,
       resolvedFrom,
       pluginsDir: join(selectedRoot, "plugins"),
       skillsDir: join(selectedRoot, "skills"),

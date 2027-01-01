@@ -64,18 +64,26 @@ export function runDoctor({
   const warnCount = () => checks.filter((c) => c.severity === "WARN").length;
 
   // D0：先報路徑、探測來源與宿主進程狀態（即使尚未建立鎖檔或鎖檔損毀也要先回報）
+  const targetAdapters = selectTargetAdapters(adapters, harness);
   const detections = {};
   const hostStatus = {};
   push("D0", "INFO", "siltloop", `repoRoot=${repoRoot}，lockPath=${lockPath}`);
-  for (const adapter of selectTargetAdapters(adapters, harness)) {
+  for (const adapter of targetAdapters) {
     if (typeof adapter.detect === "function") {
       const det = adapter.detect(envOpts);
       detections[adapter.id] = det;
+      const rootDisplay = det.isLink
+        ? `${det.configRoot} [link → ${det.resolvedConfigRoot ?? "broken"}]`
+        : det.resolvedConfigRoot && !samePath(det.resolvedConfigRoot, det.configRoot)
+          ? `${det.configRoot}（real=${det.resolvedConfigRoot}）`
+          : det.configRoot;
+      const statePart = det.installState ? `，state=${det.installState}` : "";
+      const agentsPart = det.agentsDir ? `，agentsDir=${det.agentsDir}` : "";
       push(
         "D0",
         "INFO",
         adapter.id,
-        `configRoot=${det.configRoot}（from=${det.resolvedFrom ?? "default"}，installed=${det.installed}），skillsDir=${det.skillsDir ?? "-"}，pluginsDir=${det.pluginsDir ?? "-"}`,
+        `configRoot=${rootDisplay}（from=${det.resolvedFrom ?? "default"}，installed=${det.installed}${statePart}），skillsDir=${det.skillsDir ?? "-"}，pluginsDir=${det.pluginsDir ?? "-"}${agentsPart}`,
       );
     }
     const hs = detectHost(adapter.id);
@@ -103,9 +111,18 @@ export function runDoctor({
   if (!loaded.exists) {
     push("D1", "WARN", lockPath, "尚未建立鎖檔（尚未執行過 install）");
     for (const lp of legacyFiles) push("D1", "WARN", lp, LEGACY_LOCK_HINT);
+    // S1：宿主層唯讀契約核查（如 ZCode metadataBudget 與市場對帳）不依賴鎖檔條目，對已安裝的目標 harness 一律執行
+    for (const adapter of targetAdapters) {
+      if (typeof adapter.checkContract !== "function") continue;
+      if (!detections[adapter.id]?.installed) continue;
+      for (const c of adapter.checkContract({ repoRoot, ...envOpts }, [])) {
+        push("D5", c.severity, c.subject, c.message);
+      }
+    }
+    const hardFails = checks.filter((c) => c.severity === "FAIL").length;
     return {
-      ok: true,
-      hardFails: 0,
+      ok: hardFails === 0,
+      hardFails,
       warnings: warnCount(),
       paths: pathsSummary,
       hostStatus,
@@ -324,8 +341,12 @@ export function runDoctor({
     }
   }
 
-  // D5：宿主契約檢查
-  for (const h of seenHarnesses) {
+  // D5：宿主契約檢查（S1：含已安裝目標 harness 的宿主層核查，不限鎖檔已有條目者）
+  const contractHarnesses = new Set([
+    ...seenHarnesses,
+    ...targetAdapters.filter((a) => detections[a.id]?.installed).map((a) => a.id),
+  ]);
+  for (const h of contractHarnesses) {
     const adapter = adapters.get(h);
     if (!adapter || typeof adapter.checkContract !== "function") continue;
     const hEntries = entries.filter((e) => e.harness === h);

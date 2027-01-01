@@ -19,12 +19,19 @@ import {
 import { dirname, join, resolve, sep } from "node:path";
 import { codePointSort } from "./hash.mjs";
 
-/** 原子寫檔：先寫 .tmp.<pid> 再 rename，避免半截檔。 */
+/** 原子寫檔：先寫 .tmp.<pid> 再 rename，避免半截檔；rename 失敗時清理 .tmp。 */
 export function atomicWriteFile(filePath, content) {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
   writeFileSync(tmp, content, typeof content === "string" ? "utf-8" : undefined);
-  renameSync(tmp, filePath);
+  try {
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {}
+    throw err;
+  }
 }
 
 /** 格式化備份時間戳（YYYYMMDD-HHMMSS，UTC）。 */
@@ -99,6 +106,46 @@ export function rawLinkTarget(linkPath) {
   } catch {
     return null;
   }
+}
+
+/** 檢視設定根目錄的實體狀態：是否為連結、解析後真實路徑與安裝態（installed / not_installed / broken_link）。 */
+export function inspectConfigRoot(rootPath) {
+  const link = isLink(rootPath);
+  if (link) {
+    const real = resolveLinkTarget(rootPath);
+    if (real) {
+      return {
+        isLink: true,
+        resolvedConfigRoot: real,
+        exists: true,
+        installState: "installed",
+      };
+    }
+    return {
+      isLink: true,
+      resolvedConfigRoot: null,
+      exists: false,
+      installState: "broken_link",
+    };
+  }
+  if (existsSync(rootPath)) {
+    let real = resolve(rootPath);
+    try {
+      real = realpathSync(rootPath);
+    } catch {}
+    return {
+      isLink: false,
+      resolvedConfigRoot: real,
+      exists: true,
+      installState: "installed",
+    };
+  }
+  return {
+    isLink: false,
+    resolvedConfigRoot: null,
+    exists: false,
+    installState: "not_installed",
+  };
 }
 
 /**
