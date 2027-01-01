@@ -1,6 +1,6 @@
 ---
-description: 把记忆收件箱里的事实候选蒸馏进项目长期记忆（支持 --dry-run 两阶段确认、status、audit、search、archive、view）
-argument-hint: "[--dry-run | status | audit | search <词> | view]"
+description: 把记忆收件箱里的事实候选蒸馏进项目长期记忆（支持 --dry-run 两阶段确认、status、audit [--metrics]、feedback、search、archive、view）
+argument-hint: "[--dry-run | status | audit [--metrics] | feedback <id> <upvote|downvote> | search <词> | view]"
 ---
 
 把收件箱里 `/memory-add` 写入的事实候选，蒸馏成 `MEMORY.md` 里的长期记忆。
@@ -38,9 +38,10 @@ node "$ML" status                        # → JSON: {root, memoryDir, pending, 
 
 2. **快捷只读子模式**：
    - `$ARGUMENTS` 是 `status` → 只汇报待蒸馏条数、截断率（`usageRatio`）、专题/归档数，到此为止。
-   - `$ARGUMENTS` 是 `audit` → 跑 `node "$ML" audit`（需要执行 `command` 类 `verify` 重验时显式加 `--run-verify`），汇报断径、超限、长寿未复核、收件箱 `VERIFIED`/`UNVERIFIED` 状态与冲突清单。
+   - `$ARGUMENTS` 是 `audit`（或 `audit --metrics`）→ 跑 `node "$ML" audit`（需要执行 `command` 类 `verify` 重验时显式加 `--run-verify`；需要 5 项品质与 ROI 指标及退役候选清单时加 `--metrics`），汇报断径、超限、长寿未复核、收件箱 `VERIFIED`/`UNVERIFIED` 状态、冲突清单、负效用／90 天零命中退役清单与 SNR 指标。
+   - `$ARGUMENTS` 以 `feedback ` 开头 → 跑 `node "$ML" feedback <id|key> <upvote|downvote|hit> [--reason "<原因>"]`，记录至独立的 `<memoryDir>/.utility.json`（不改写 `MEMORY.md` 正文）。
    - `$ARGUMENTS` 以 `search ` 开头 → 跑 `node "$ML" search <关键词>`（支持 `--topic` / `--path` / `--include-archive` / `--json`；注意：带 `--topic` 时只搜该专题、不扫 `archive/`；搜以 `--` 开头的词请先加 `--` 分隔）。
-   - `$ARGUMENTS` 是 `view` → 跑 `node "$ML" view`，生成单档 HTML 检视器（默认 `<memoryDir>/.viewer.html`；本仓 `.gitignore` 已忽略，**其它仓库请自行将 `.agents/memory/.viewer.html` 与 `.agents/memory/.MEMORY.md.bak` 加入 `.gitignore` 或 `.git/info/exclude`**）并汇报路径。
+   - `$ARGUMENTS` 是 `view` → 跑 `node "$ML" view`，生成单档 HTML 检视器（默认 `<memoryDir>/.viewer.html`；本仓 `.gitignore` 已忽略，**其它仓库请自行将 `.agents/memory/.viewer.html`、`.agents/memory/.MEMORY.md.bak`、`.agents/memory/.utility.json` 与 `.agents/memory/.metrics.jsonl` 加入 `.gitignore` 或 `.git/info/exclude`**）并汇报路径。
 
 3. **读现有记忆与全部候选**：
 

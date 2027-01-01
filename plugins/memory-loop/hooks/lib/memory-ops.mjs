@@ -11,6 +11,20 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDestructiveCommand, listInbox, normalizeVerify, removeInboxIds } from "./store.mjs";
+import {
+  computeUtilityScore,
+  loadUtilityLedger,
+  lookupMemoryUtility,
+  markUtilityArchived,
+  memoryEntryKey,
+  resetUtilityDownvotes,
+} from "./utility.mjs";
+import {
+  RETIREMENT_ZERO_HIT_DAYS,
+  appendMetricsEvent,
+  collectRetirementCandidates,
+  computeMemoryMetrics,
+} from "./metrics.mjs";
 
 export const DEFAULT_CLI_PATH = fileURLToPath(new URL("./project.mjs", import.meta.url));
 
@@ -212,45 +226,62 @@ function latestDateMs(text) {
   return max;
 }
 
-/** 给单条记忆打相关性分数。 */
-function scoreEntry(raw, sectionTitle, changedPaths, now) {
+/** 判斷單條記憶是否命中工作樹異動路徑（供排序加權與 SessionStart HIT 計分共用）。 */
+export function matchesChangedPath(raw, changedPaths) {
+  if (!Array.isArray(changedPaths) || changedPaths.length === 0) return false;
+  const lower = String(raw ?? "").toLowerCase();
+  for (const p of changedPaths) {
+    const norm = String(p).replace(/\\/g, "/").toLowerCase();
+    if (!norm) continue;
+    const base = basename(norm);
+    const top = norm.split("/")[0];
+    if (lower.includes(norm) || (base.length >= 4 && lower.includes(base)) || (top.length >= 3 && lower.includes(`${top}/`))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 给单条记忆打相关性分数（baseScore + utilityDelta）。 */
+function scoreEntry(raw, sectionTitle, changedPaths, now, utilityLedger = null) {
   let score = 0;
-  const lower = raw.toLowerCase();
   if (/\[pin\]/i.test(raw) || /核心|必读|索引|topics\//i.test(sectionTitle) || /topics\/[\w.-]+\.md/.test(raw)) {
     score += 10;
   }
-  if (Array.isArray(changedPaths) && changedPaths.length > 0) {
-    for (const p of changedPaths) {
-      const norm = String(p).replace(/\\/g, "/").toLowerCase();
-      if (!norm) continue;
-      const base = basename(norm);
-      const top = norm.split("/")[0];
-      if (lower.includes(norm) || (base.length >= 4 && lower.includes(base)) || (top.length >= 3 && lower.includes(`${top}/`))) {
-        score += 3;
-        break;
-      }
-    }
+  if (matchesChangedPath(raw, changedPaths)) {
+    score += 3;
   }
   if (/pitfall|坑|根因|挂人|convention|口径|约定|红线/i.test(raw)) score += 2;
   else if (/fact|实测|实证|环境/i.test(raw)) score += 1;
 
   const dMs = latestDateMs(raw);
   if (dMs > 0 && now - dMs <= 30 * 86400000) score += 1;
+
+  if (utilityLedger) {
+    const lookup = lookupMemoryUtility(utilityLedger, raw);
+    if (lookup?.entry) {
+      score += computeUtilityScore(lookup.entry).utilityDelta;
+    }
+  }
   return score;
 }
 
 /**
  * 注入相关性排序与裁剪：
  * - 未超 maxChars 原样返回；
- * - 超限时按 [pin]/topics 索引 > 路径亲和 > 类型 > 时效 选入条目，保留原分节顺序；
+ * - 超限时按 [pin]/topics 索引 > 路径亲和 > 类型 > 时效 + Utility Ledger 降权选入条目，保留原分节顺序；
  * - 解析失败时回退按行截断；
  * - 被裁条目在尾部附索引提示。
  */
-export function rankAndSelectMemory(markdown, { maxChars = DEFAULT_MAX_CHARS, changedPaths = [], now = Date.now(), memFile = "MEMORY.md" } = {}) {
+export function rankAndSelectMemory(markdown, { maxChars = DEFAULT_MAX_CHARS, changedPaths = [], now = Date.now(), memFile = "MEMORY.md", utilityLedger = null } = {}) {
   const mem = String(markdown ?? "").trim();
-  if (!mem) return { text: "", truncated: false, droppedCount: 0, droppedTopics: [], fallback: false };
+  if (!mem) return { text: "", truncated: false, droppedCount: 0, droppedTopics: [], fallback: false, selectedEntries: [] };
   if (mem.length <= maxChars) {
-    return { text: mem, truncated: false, droppedCount: 0, droppedTopics: [], fallback: false };
+    const parsedAll = parseMemoryEntries(mem, { allowNoHeading: true });
+    const selectedEntries = parsedAll
+      ? parsedAll.sections.flatMap((sec) => sec.entries.map((ent) => ent.lines.join("\n")))
+      : [];
+    return { text: mem, truncated: false, droppedCount: 0, droppedTopics: [], fallback: false, selectedEntries };
   }
 
   const parsed = parseMemoryEntries(mem);
@@ -263,6 +294,7 @@ export function rankAndSelectMemory(markdown, { maxChars = DEFAULT_MAX_CHARS, ch
       droppedCount: 0,
       droppedTopics: [],
       fallback: true,
+      selectedEntries: [],
     };
   }
 
@@ -276,7 +308,7 @@ export function rankAndSelectMemory(markdown, { maxChars = DEFAULT_MAX_CHARS, ch
         sectionTitle: sec.title,
         heading: sec.heading,
         raw,
-        score: scoreEntry(raw, sec.title, changedPaths, now),
+        score: scoreEntry(raw, sec.title, changedPaths, now, utilityLedger),
       });
     });
   });
@@ -311,6 +343,7 @@ export function rankAndSelectMemory(markdown, { maxChars = DEFAULT_MAX_CHARS, ch
       droppedCount: flat.length,
       droppedTopics: [...new Set(flat.map((x) => x.sectionTitle))],
       fallback: true,
+      selectedEntries: [],
     };
   }
 
@@ -318,12 +351,16 @@ export function rankAndSelectMemory(markdown, { maxChars = DEFAULT_MAX_CHARS, ch
   const droppedTopics = [...new Set(dropped.map((x) => x.sectionTitle))];
 
   const outLines = [];
+  const selectedEntries = [];
   if (parsed.header) outLines.push(parsed.header);
   parsed.sections.forEach((sec, sIdx) => {
     const picked = flat.filter((x) => x.sIdx === sIdx && selected.has(x));
     if (picked.length === 0) return;
     outLines.push("", sec.heading);
-    for (const p of picked) outLines.push(p.raw);
+    for (const p of picked) {
+      outLines.push(p.raw);
+      selectedEntries.push(p.raw);
+    }
   });
 
   const topicNote = droppedTopics.length ? `（主题：${droppedTopics.slice(0, 3).join("、")}${droppedTopics.length > 3 ? "等" : ""}）` : "";
@@ -335,6 +372,7 @@ export function rankAndSelectMemory(markdown, { maxChars = DEFAULT_MAX_CHARS, ch
     droppedCount: dropped.length,
     droppedTopics,
     fallback: false,
+    selectedEntries,
   };
 }
 
@@ -371,13 +409,15 @@ function extractBacktickPaths(text, rootEntries) {
   return [...found];
 }
 
-/** 确定性审计：断径 / 超限 / 积压 / 长寿未复核 / 收件箱 verify 重验与矛盾侦测。 */
+/** 确定性审计：断径 / 超限 / 积压 / 长寿未复核 / 收件箱 verify 重验、矛盾侦测、退役清单与可选 SNR 指标。 */
 export function auditMemory(ctx, {
   maxChars = DEFAULT_MAX_CHARS,
   threshold = DEFAULT_DISTILL_THRESHOLD,
   maxAgeDays = DEFAULT_DISTILL_MAX_AGE_DAYS,
   staleDays = DEFAULT_STALE_DAYS,
+  zeroHitDays = RETIREMENT_ZERO_HIT_DAYS,
   runVerify = false,
+  includeMetrics = false,
   now = Date.now(),
 } = {}) {
   const memFile = join(ctx.memoryDir, "MEMORY.md");
@@ -439,6 +479,17 @@ export function auditMemory(ctx, {
 
   const inboxVerification = verifyInbox(ctx, inbox, { runCommand: runVerify });
   const conflicts = detectConflicts(ctx, inbox);
+  const ledger = loadUtilityLedger(ctx);
+  const activeEntries = loadActiveMemoryEntries(ctx);
+  const { candidates: retirementCandidates, pinWarnings } = collectRetirementCandidates({
+    activeEntries,
+    ledger,
+    brokenPaths,
+    conflicts,
+    inboxVerification,
+    now,
+    zeroHitDays,
+  });
 
   const warnings = [];
   if (truncated) warnings.push(`MEMORY.md 已超出注入上限（${chars}/${maxChars} 字符，${Math.round(usageRatio * 100)}%），将触发相关性裁剪`);
@@ -452,6 +503,34 @@ export function auditMemory(ctx, {
   if (conflicts.length > 0) {
     warnings.push(`发现 ${conflicts.length} 处收件箱候选与活跃记忆冲突（CONFLICT）`);
   }
+  for (const pw of pinWarnings) {
+    warnings.push(pw.message);
+  }
+  const negUtilityCount = retirementCandidates.filter((c) =>
+    c.reasons.some((r) => r.code === "negative_utility"),
+  ).length;
+  if (negUtilityCount > 0 && pinWarnings.length < negUtilityCount) {
+    warnings.push(`发现 ${negUtilityCount} 条负效用过高条目（downvotes >= 2 且 downvotes > upvotes），建议复检或 ARCHIVE`);
+  }
+
+  let metrics = null;
+  if (includeMetrics) {
+    metrics = computeMemoryMetrics(ctx, {
+      activeEntries,
+      memoryChars: chars,
+      maxChars,
+      ledger,
+      now,
+    });
+    if (metrics.snr.status === "RED") {
+      warnings.push(
+        `沉淀信噪比（SNR）偏低：${Math.round(metrics.snr.value * 100)}% < 60%（${metrics.snr.mergedCount}/${metrics.snr.inboxTotal}），建议收紧外部信号触发门槛`,
+      );
+    }
+    if (metrics.repeatPitfall30d.status === "RED") {
+      warnings.push(`30 天内发生 ${metrics.repeatPitfall30d.count} 次重复踩坑，请检查既有规则描述触发词或转为强约束测试`);
+    }
+  }
 
   return {
     ok: warnings.length === 0,
@@ -464,6 +543,9 @@ export function auditMemory(ctx, {
     archive: { count: archive.length, files: archive.map((a) => a.rel) },
     brokenPaths,
     staleEntries,
+    retirementCandidates,
+    pinWarnings,
+    ...(includeMetrics ? { metrics } : {}),
   };
 }
 
@@ -567,6 +649,9 @@ export function archiveEntry(ctx, { match, from = "MEMORY.md", reason, replacedB
     // 第 2 步：再原子更新原活跃档（整段移出，不留孤儿延续行）
     const remaining = [...lines.slice(0, startIdx), ...lines.slice(endIdx + 1)].join(eol);
     writeTextAtomic(srcAbs, remaining);
+
+    // 第 3 步：Utility Ledger 标记 archived（fail-open，账本无该键时静默略过）
+    markUtilityArchived(ctx, memoryEntryKey(removedLine), { now });
 
     return {
       archived: true,
@@ -1056,7 +1141,7 @@ export function applyDeltaPlan(ctx, plan, {
         continue;
       }
       splices.push({ startIdx, endIdx, replacement: newLines });
-      diff.push({ op: "EDIT", line: target.startLine, removed: removedBlock, added: newLines, reason, inboxIds: opInboxIds });
+      diff.push({ op: "EDIT", line: target.startLine, removed: removedBlock, added: newLines, reason, inboxIds: opInboxIds, resetDownvotes: op.resetDownvotes === true });
       continue;
     }
 
@@ -1183,6 +1268,61 @@ export function applyDeltaPlan(ctx, plan, {
   }
 
   const inboxRes = removeInboxIds(ctx, [...mergedInboxIds]);
+
+  // Utility Ledger 副作用：ARCHIVE / SUPERSEDE 标记旧条目 archived；EDIT 可选重置 downvotes
+  for (const dItem of diff) {
+    if ((dItem.op === "ARCHIVE" || dItem.op === "SUPERSEDE") && Array.isArray(dItem.removed)) {
+      markUtilityArchived(ctx, memoryEntryKey(dItem.removed.join("\n")), { now });
+    } else if (dItem.op === "EDIT" && dItem.resetDownvotes === true && Array.isArray(dItem.removed)) {
+      resetUtilityDownvotes(ctx, memoryEntryKey(dItem.removed.join("\n")), { reason: dItem.reason, now });
+    }
+  }
+
+  // 轻量指标日志（.metrics.jsonl，fail-open，不入热层）
+  const mergedOps = diff.filter((dItem) => dItem.op === "ADD" || dItem.op === "EDIT" || dItem.op === "SUPERSEDE").length;
+  const planObj = !Array.isArray(plan) && plan && typeof plan === "object" ? plan : {};
+  const explicitInboxTotal = Number.isFinite(planObj.inboxTotal) ? Math.max(0, planObj.inboxTotal) : null;
+  const explicitDropped = Number.isFinite(planObj.droppedCount) ? Math.max(0, planObj.droppedCount) : null;
+  const inboxTotal =
+    explicitInboxTotal !== null
+      ? explicitInboxTotal
+      : explicitDropped !== null
+        ? mergedOps + explicitDropped
+        : inbox.length > 0
+          ? inbox.length
+          : mergedOps;
+  const droppedCount =
+    explicitDropped !== null ? explicitDropped : Math.max(0, inboxTotal - mergedOps);
+
+  const verifiedIds = new Set(
+    verifications.filter((v) => v.status === VERIFY_STATUS.VERIFIED && v.id).map((v) => v.id),
+  );
+  const unverifiedIds = new Set(
+    verifications.filter((v) => v.status === VERIFY_STATUS.UNVERIFIED && v.id).map((v) => v.id),
+  );
+  let preferenceCount = 0;
+  let rawInboxChars = 0;
+  for (const id of mergedInboxIds) {
+    const rec = inboxMap.get(id);
+    if (!rec) continue;
+    if (rec.type === "preference") preferenceCount += 1;
+    rawInboxChars += String(rec.fact ?? "").length + String(rec.evidence ?? "").length;
+  }
+  const activeEntriesAfter = parseMemoryEntries(nextContent, { allowNoHeading: true })?.entryCount ?? 0;
+  appendMetricsEvent(ctx, {
+    ts: new Date(now).toISOString(),
+    event: "distill",
+    inboxTotal,
+    mergedCount: mergedOps,
+    droppedCount,
+    verifiedCount: verifiedIds.size,
+    unverifiedCount: unverifiedIds.size,
+    preferenceCount,
+    memoryChars: writeRes.chars,
+    activeEntries: activeEntriesAfter,
+    rawInboxChars,
+  });
+
   return {
     applied: true,
     ok: true,

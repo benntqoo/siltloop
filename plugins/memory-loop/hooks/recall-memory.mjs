@@ -20,8 +20,10 @@ import {
   DEFAULT_MAX_CHARS,
   formatInboxHint,
   listLayerFiles,
+  matchesChangedPath,
   rankAndSelectMemory,
 } from "./lib/memory-ops.mjs";
+import { loadUtilityLedger, memoryEntryKey, recordUtilityEvent } from "./lib/utility.mjs";
 
 const MAX_CHARS = Number(process.env.MEMORY_LOOP_MAX_CHARS) || DEFAULT_MAX_CHARS;
 const DISTILL_THRESHOLD = Number(process.env.MEMORY_LOOP_DISTILL_THRESHOLD) || DEFAULT_DISTILL_THRESHOLD;
@@ -66,9 +68,34 @@ try {
       mem = "";
     }
     if (mem) {
-      const changedPaths = mem.length > MAX_CHARS ? detectChangedPaths(ctx.root) : [];
-      const selected = rankAndSelectMemory(mem, { maxChars: MAX_CHARS, changedPaths, memFile });
+      const utilityLedger = loadUtilityLedger(ctx);
+      const changedPaths = detectChangedPaths(ctx.root);
+      const selected = rankAndSelectMemory(mem, {
+        maxChars: MAX_CHARS,
+        changedPaths,
+        memFile,
+        utilityLedger,
+      });
       parts.push(`[memory-loop] 本项目长期记忆（${memFile}）:\n${selected.text}`);
+
+      // Utility Ledger HIT：仅对实际注入且命中当轮工作树改动路径的条目记 HIT（同 session 去重，fail-open）
+      if (changedPaths.length > 0 && Array.isArray(selected.selectedEntries)) {
+        const sessionId = field(payload, "session_id", "sessionId") || "";
+        for (const rawEntry of selected.selectedEntries) {
+          if (!matchesChangedPath(rawEntry, changedPaths)) continue;
+          try {
+            recordUtilityEvent(ctx, {
+              key: memoryEntryKey(rawEntry),
+              kind: "memory",
+              ref: rawEntry.replace(/^[-*]\s+/, "").slice(0, 120),
+              event: "HIT",
+              sessionId,
+            });
+          } catch {
+            // fail-open：记账异常绝不阻塞启动注入
+          }
+        }
+      }
     }
   }
 

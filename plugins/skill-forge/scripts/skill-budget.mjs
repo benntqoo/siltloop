@@ -19,7 +19,7 @@
 // （规则同读自 NodeSkillAdapter）。
 
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,10 @@ export const LISTING_HEADER = "The following skills are available for use with t
 export const LINE_CAP = 250;
 export const DEFAULT_BUDGET = 20000;
 export const BUDGET_WARN_RATIO = 0.85;
+export const SKILL_HIT_RATE_30D_TARGET = 0.4;
+export const SKILL_ZERO_HIT_DAYS = 90;
+const DAY_MS = 86400000;
+const WINDOW_30D_MS = 30 * DAY_MS;
 const OFFICIAL = "zcode-plugins-official";
 
 /**
@@ -636,17 +640,194 @@ export function admissionReport(res) {
   return lines.join("\n");
 }
 
+function resolveMemoryDirForRoot(projectRoot) {
+  for (const rel of [".agents/guardrails.json", ".zcode/guardrails.json"]) {
+    const cfg = readJson(join(projectRoot, rel));
+    const dir = typeof cfg?.memory?.dir === "string" ? cfg.memory.dir.trim().replace(/\\/g, "/") : "";
+    if (dir && !dir.startsWith("/") && !/^[a-zA-Z]:/.test(dir) && !dir.split("/").includes("..")) {
+      return join(projectRoot, dir);
+    }
+  }
+  return join(projectRoot, ".agents", "memory");
+}
+
+function loadProjectUtilityLedger(projectRoot) {
+  const file = join(resolveMemoryDirForRoot(projectRoot), ".utility.json");
+  const parsed = readJson(file);
+  if (parsed && typeof parsed === "object" && parsed.entries && typeof parsed.entries === "object" && !Array.isArray(parsed.entries)) {
+    return { file, exists: true, entries: parsed.entries };
+  }
+  return { file, exists: false, entries: {} };
+}
+
+/**
+ * 整合技能庫品質與 ROI 指標（v2 §4.4 & §6.2）：
+ * - 清單用量與預算燈號（OK / WARN / RED）
+ * - --lint 合規率（OK / WARN / DROP）
+ * - 30 天專案技能命中率（目標 ≥ 40%）
+ * - 負分技能清單（downvotes >= 2 && downvotes > upvotes）與 90 天零命中退役建議清單（只報建議、不刪檔）
+ */
+export function computeSkillMetrics(result, {
+  root = process.cwd(),
+  now = Date.now(),
+  zeroHitDays = SKILL_ZERO_HIT_DAYS,
+} = {}) {
+  const target = resolveSkillTarget(root);
+  const ledger = loadProjectUtilityLedger(target.root);
+
+  const usageRatio = result.budget > 0 ? Number((result.total / result.budget).toFixed(4)) : 0;
+  const budgetStatus =
+    result.total > result.budget ? "RED" : usageRatio >= BUDGET_WARN_RATIO ? "WARN" : "OK";
+
+  let lintOk = 0;
+  let lintWarn = 0;
+  let lintDrop = 0;
+  for (const e of result.entries) {
+    const rank = lintRank(e);
+    if (rank === 0) lintDrop += 1;
+    else if (rank === 1) lintWarn += 1;
+    else lintOk += 1;
+  }
+  const totalSkills = result.entries.length;
+  const lintComplianceRate = totalSkills > 0 ? Number((lintOk / totalSkills).toFixed(4)) : 1;
+  const lintStatus = lintDrop > 0 ? "RED" : lintWarn > 0 ? "WARN" : "OK";
+
+  const workspaceSkills = result.entries.filter((e) => e.group === "workspace");
+  let hitSkills30d = 0;
+  const negativeUtilitySkills = [];
+  const zeroHit90dSkills = [];
+  const zeroHitWindowMs = zeroHitDays * DAY_MS;
+
+  for (const e of workspaceSkills) {
+    const key = `skill:${e.name}`;
+    const u = ledger.entries[key] ?? null;
+    const hits = Number.isFinite(u?.hits) ? Math.max(0, u.hits) : 0;
+    const upvotes = Number.isFinite(u?.upvotes) ? Math.max(0, u.upvotes) : 0;
+    const downvotes = Number.isFinite(u?.downvotes) ? Math.max(0, u.downvotes) : 0;
+    const rawUtility = upvotes - 2 * downvotes;
+    const lastUsedMs = u?.lastUsedAt ? Date.parse(u.lastUsedAt) : NaN;
+
+    if (hits >= 1 && Number.isFinite(lastUsedMs) && now - lastUsedMs <= WINDOW_30D_MS) {
+      hitSkills30d += 1;
+    }
+
+    if (downvotes >= 2 && downvotes > upvotes) {
+      negativeUtilitySkills.push({
+        name: e.name,
+        key,
+        file: e.file,
+        hits,
+        upvotes,
+        downvotes,
+        rawUtility,
+        recommendation: "建議精修／合併／改為命令／歸檔",
+      });
+    }
+
+    let staleZeroHit = false;
+    let ageDays = 0;
+    if (Number.isFinite(lastUsedMs) && now - lastUsedMs > zeroHitWindowMs) {
+      staleZeroHit = true;
+      ageDays = Math.floor((now - lastUsedMs) / DAY_MS);
+    } else if (hits === 0) {
+      try {
+        const mtimeMs = statSync(e.file).mtimeMs;
+        if (Number.isFinite(mtimeMs) && now - mtimeMs > zeroHitWindowMs) {
+          staleZeroHit = true;
+          ageDays = Math.floor((now - mtimeMs) / DAY_MS);
+        }
+      } catch {
+        // fail-open
+      }
+    }
+    if (staleZeroHit) {
+      zeroHit90dSkills.push({
+        name: e.name,
+        key,
+        file: e.file,
+        hits,
+        ageDays,
+        recommendation: "建議精修／合併／改為命令／歸檔",
+      });
+    }
+  }
+
+  const hitRateValue =
+    workspaceSkills.length > 0 ? Number((hitSkills30d / workspaceSkills.length).toFixed(4)) : null;
+  const hitRateStatus =
+    hitRateValue === null ? "NO_DATA" : hitRateValue >= SKILL_HIT_RATE_30D_TARGET ? "OK" : "WARN";
+
+  return {
+    budget: {
+      total: result.total,
+      limit: result.budget,
+      usageRatio,
+      status: budgetStatus,
+    },
+    lint: {
+      total: totalSkills,
+      ok: lintOk,
+      warn: lintWarn,
+      drop: lintDrop,
+      complianceRate: lintComplianceRate,
+      status: lintStatus,
+    },
+    hitRate30d: {
+      value: hitRateValue,
+      target: SKILL_HIT_RATE_30D_TARGET,
+      status: hitRateStatus,
+      hitSkills: hitSkills30d,
+      workspaceSkills: workspaceSkills.length,
+    },
+    negativeUtilitySkills,
+    zeroHit90dSkills,
+    utilityLedger: {
+      file: ledger.file,
+      exists: ledger.exists,
+    },
+  };
+}
+
+export function skillMetricsReport(metrics) {
+  const pct = (v) => (v === null ? "N/A" : `${Math.round(v * 100)}%`);
+  const lines = [
+    `[skill-audit --metrics] 技能庫品質與 ROI 指標`,
+    `  [${metrics.budget.status}] 清單用量：${fmt(metrics.budget.total)} / ${fmt(metrics.budget.limit)} 字符（${pct(metrics.budget.usageRatio)}）`,
+    `  [${metrics.lint.status}] Frontmatter 合規率：${pct(metrics.lint.complianceRate)}（OK ${metrics.lint.ok} / WARN ${metrics.lint.warn} / DROP ${metrics.lint.drop}）`,
+    `  [${metrics.hitRate30d.status}] 30 天專案技能命中率：${pct(metrics.hitRate30d.value)}（${metrics.hitRate30d.hitSkills}/${metrics.hitRate30d.workspaceSkills}，健康線 ≥ 40%）`,
+  ];
+  if (metrics.negativeUtilitySkills.length > 0) {
+    lines.push(`  [WARN] 負分技能清單（${metrics.negativeUtilitySkills.length} 條，不自動刪除）：`);
+    for (const s of metrics.negativeUtilitySkills) {
+      lines.push(`    - ${s.name}（${s.upvotes}↑/${s.downvotes}↓, score=${s.rawUtility}）：${s.recommendation}`);
+    }
+  } else {
+    lines.push(`  [OK] 負分技能清單：0 條`);
+  }
+  if (metrics.zeroHit90dSkills.length > 0) {
+    lines.push(`  [WARN] 90 天零命中技能（${metrics.zeroHit90dSkills.length} 條，不自動刪除）：`);
+    for (const s of metrics.zeroHit90dSkills) {
+      lines.push(`    - ${s.name}（${s.ageDays} 天零命中）：${s.recommendation}`);
+    }
+  } else {
+    lines.push(`  [OK] 90 天零命中技能：0 條`);
+  }
+  return lines.join("\n");
+}
+
 /**
  * 命令行：`--root` `--home` `--app-dir` `--budget`（仅覆盖显示的预算）；`--cost <目录,…>` 估算候选的边际成本，
  * `--as <插件名>` 按插件 skill 计；`--lint` 逐条报 frontmatter 规格；`--gate <目录>` 执行入库五道验证闸；
+ * `--metrics` 输出清单用量、--lint 合规率、30 天命中率与负分/90 天零命中技能清单；
  * `--json` 输出结构化结果（每条带 lint）。
  */
 export function main(argv = process.argv.slice(2)) {
-  const opts = { root: process.cwd(), home: homedir(), appDir: defaultAppDir(), cost: [], as: "", gate: "", json: false, lint: false, budget: 0 };
+  const opts = { root: process.cwd(), home: homedir(), appDir: defaultAppDir(), cost: [], as: "", gate: "", json: false, lint: false, metrics: false, budget: 0 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") opts.json = true;
     else if (a === "--lint") opts.lint = true;
+    else if (a === "--metrics") opts.metrics = true;
     else if (a === "--cost") opts.cost.push(...String(argv[++i] ?? "").split(",").filter(Boolean));
     else if (a === "--as") opts.as = String(argv[++i] ?? "");
     else if (a === "--gate") opts.gate = String(argv[++i] ?? "");
@@ -670,6 +851,11 @@ export function main(argv = process.argv.slice(2)) {
     }
     const result = collectSkills(opts);
     if (opts.budget > 0) result.budget = opts.budget;
+    if (opts.metrics) {
+      const metrics = computeSkillMetrics(result, { root: opts.root });
+      if (opts.json) return metrics;
+      return { text: skillMetricsReport(metrics) };
+    }
     const costs = opts.cost.length ? costOf(opts.cost, opts.as) : [];
     if (opts.json) return { ...result, costs };
     if (opts.lint) return { text: lintReport(result) };

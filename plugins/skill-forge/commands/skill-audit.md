@@ -1,6 +1,6 @@
 ---
-description: 体检 ZCode skill 库：清单用量、数量预算、规格合规、边界重叠、形态（skill 还是命令）
-argument-hint: "[可选: 只检查某个目录]"
+description: 体检 ZCode skill 库：清单用量、数量预算、规格合规、边界重叠、形态（skill 还是命令）与 --metrics ROI 指标
+argument-hint: "[--metrics [--json] | 可选: 只检查某个目录]"
 ---
 
 体检 skill 库。**只读诊断，不要自动修改** —— 改什么由用户决定。
@@ -30,6 +30,7 @@ ZCode 每轮把所有 skill 的「名字 + 描述」拼成一份清单注入上�
 SF=$(node -e "const p=require(require('os').homedir()+'/.zcode/cli/plugins/installed_plugins.json').plugins.find(x=>x.name==='skill-forge');if(!p)process.exit(1);process.stdout.write(p.installPath)")
 node "$SF/scripts/skill-budget.mjs"                                    # 在仓库根跑
 node "$SF/scripts/skill-budget.mjs" --cost <目录>[,<目录>…] --as <插件名>   # 装之前先给候选估价
+node "$SF/scripts/skill-budget.mjs" --metrics                          # 整合预算、--lint 合规率、30 天命中率与负分/90 天零命中清单（可加 --json）
 ```
 
 读输出：

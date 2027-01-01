@@ -21,6 +21,7 @@ import {
   writeMemoryAtomic,
 } from "./memory-ops.mjs";
 import { generateViewerHtml } from "./viewer.mjs";
+import { recordUtilityEvent } from "./utility.mjs";
 
 const MAX_UP = 40;
 
@@ -128,13 +129,14 @@ function readMemoryDirOverride(root) {
 // 任何异常都输出 {error} 并 exit 1，绝不静默成功。
 // ---------------------------------------------------------------------------
 
-const SUBCOMMANDS = ["status", "add", "pending", "clear-inbox", "audit", "search", "archive", "view", "write-memory", "delta"];
+const SUBCOMMANDS = ["status", "add", "pending", "clear-inbox", "audit", "search", "archive", "view", "write-memory", "delta", "feedback"];
 
 const VALUE_FLAGS = new Set([
   "--type", "--fact", "--evidence", "--cwd", "--supersedes", "--confidence",
   "--signal", "--verify", "--verify-kind", "--verify-ref",
   "--topic", "--path", "--from", "--match", "--match-file", "--reason", "--replaced-by",
   "--out", "--max-chars", "--threshold", "--max-age", "--stale-days", "--content",
+  "--kind", "--ref", "--session", "--zero-hit-days",
 ]);
 
 function parseArgs(argv) {
@@ -236,7 +238,31 @@ export function main(argv = process.argv.slice(2), { stdinText } = {}) {
     }
     if (sub === "pending") return { records: listInbox(ctx) };
     if (sub === "clear-inbox") return clearInbox(ctx);
-    if (sub === "audit") return auditMemory(ctx, { maxChars, threshold, maxAgeDays, staleDays, runVerify: !!a["run-verify"] });
+    if (sub === "audit") {
+      return auditMemory(ctx, {
+        maxChars,
+        threshold,
+        maxAgeDays,
+        staleDays,
+        zeroHitDays: numOpt(a["zero-hit-days"], 90),
+        runVerify: !!a["run-verify"],
+        includeMetrics: !!a.metrics,
+      });
+    }
+    if (sub === "feedback") {
+      const [idOrKey, action] = rest;
+      if (!idOrKey || !action) {
+        return { error: "用法：feedback <id|key> <upvote|downvote|hit> [--kind memory|skill] [--ref <说明>] [--reason <原因>] [--session <id>]" };
+      }
+      return recordUtilityEvent(ctx, {
+        key: idOrKey,
+        kind: a.kind,
+        ref: a.ref || "",
+        event: action,
+        reason: a.reason || "",
+        sessionId: a.session || "",
+      });
+    }
     if (sub === "search") {
       return searchMemory(ctx, {
         query: rest.join(" "),

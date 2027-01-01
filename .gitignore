@@ -14,5 +14,7 @@ Thumbs.db
 .agents/memory/state.json
 .agents/memory/.viewer.html
 .agents/memory/.MEMORY.md.bak
+.agents/memory/.utility.json
+.agents/memory/.metrics.jsonl
 .codegraph/
 .mimosa/
