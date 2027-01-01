@@ -1,8 +1,8 @@
 // src/shims/minimax-hook.mjs — MiniMax Code snake_case JSON ↔ siltloop 鉤子薄轉譯器。
 //
 // 職責：
-//   1. 將 MiniMax 小寫原生工具名（bash / write / edit / read / grep / glob / web_fetch / task）
-//      正規化為 siltloop 守衛規則標準名（Bash / Write / Edit / Read / Grep / Glob / WebFetch），
+//   1. 將 MiniMax 小寫原生工具名（bash / write / edit / read / grep / glob / web_fetch / skill / task / agent）
+//      正規化為 siltloop 守衛規則標準名（Bash / Write / Edit / Read / Grep / Glob / WebFetch / Skill / Task / Agent），
 //      同時保留 raw_tool_name，使 .agents/guardrails.json 寫標準名或小寫原名皆可生效。
 //   2. 補齊 MiniMax 注入的 PLUGIN_DATA → ZCODE_PLUGIN_DATA 與 MINIMAX_PROJECT_DIR → cwd 退路。
 //   3. 確保 hookSpecificOutput 必帶與當前事件一致的 hookEventName（MiniMax V1 契約要求）。
@@ -26,6 +26,8 @@ export const ZCODE_TO_MINIMAX_TOOLS = {
   WebFetch: ["web_fetch"],
   WebSearch: null, // MiniMax 由 features.webSearch 控制，非 tools 陣列項目
   Skill: ["skill"],
+  Task: null, // MiniMax Local Plugin Subagent 禁填 task
+  Agent: null, // MiniMax Local Plugin Subagent 禁填 agent
 };
 
 /** MiniMax PreToolUse 小寫原生工具名 → siltloop 守衛標準工具名。未收錄者原樣透傳。 */
@@ -38,6 +40,8 @@ export const MINIMAX_TO_ZCODE_TOOL = {
   glob: "Glob",
   web_fetch: "WebFetch",
   skill: "Skill",
+  task: "Task",
+  agent: "Agent",
 };
 
 /** 將 MiniMax 原生工具名正規化為 siltloop 標準工具名（未命中表則原樣回傳）。 */

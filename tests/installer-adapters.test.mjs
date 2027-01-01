@@ -10,7 +10,7 @@ import { ADAPTERS } from "../src/adapters/index.mjs";
 import { antigravityAdapter } from "../src/adapters/antigravity.mjs";
 import { codexAdapter } from "../src/adapters/codex.mjs";
 import { geminiCliAdapter } from "../src/adapters/gemini-cli.mjs";
-import { minimaxAdapter } from "../src/adapters/minimax.mjs";
+import { minimaxAdapter, translateSubagentToolsForMinimax } from "../src/adapters/minimax.mjs";
 import { opencodeAdapter } from "../src/adapters/opencode.mjs";
 import { workbuddyAdapter } from "../src/adapters/workbuddy.mjs";
 import { checkZcodeMetadataBudget, reconcileZcodeMarketplace, zcodeAdapter } from "../src/adapters/zcode.mjs";
@@ -1212,4 +1212,235 @@ test("M4 minimaxAdapter detect / host-detect / checkContract：優先序、junct
     [{ id: "minimax:user:subagent:implementer", kind: "subagent", name: "implementer", targetPath: badSub }],
   );
   assert.ok(cBadSub.some((c) => c.severity === "FAIL" && c.message.includes("原生小寫工具名")));
+});
+
+test("M4 審查修復（S1–S5）：環境變數不誤 break、無矛盾 agentsDir、動態定位式、checkContract 補漏、Task/Agent 雙向轉譯", () => {
+  const scratch = tmp("inst-m4-mm-s1s5-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  const mavisDir = join(scratch, "mavis-data");
+  const customCfg = join(scratch, "custom-cfg");
+  mkdirSync(fakeHome, { recursive: true });
+  mkdirSync(fakeProj, { recursive: true });
+  mkdirSync(mavisDir, { recursive: true });
+  mkdirSync(customCfg, { recursive: true });
+
+  // S1：MINIMAX_DATA_DIR 不存在時不可提早 break，必繼續回落採用存在的 MAVIS_DATA_DIR
+  const dFallback = minimaxAdapter.detect({
+    homeDir: fakeHome,
+    projectRoot: fakeProj,
+    env: { MINIMAX_DATA_DIR: join(scratch, "nonexistent-mm"), MAVIS_DATA_DIR: mavisDir },
+  });
+  assert.equal(dFallback.installed, true);
+  assert.equal(dFallback.resolvedFrom, "env");
+  assert.equal(dFallback.configRoot, mavisDir);
+  assert.ok(
+    dFallback.probeTrace.some((t) => t.source === "env" && t.key === "MINIMAX_DATA_DIR" && t.exists === false && t.selected === false),
+  );
+  assert.ok(
+    dFallback.probeTrace.some((t) => t.source === "env" && t.key === "MAVIS_DATA_DIR" && t.exists === true && t.selected === true),
+  );
+
+  // S2：detect 不回傳與 Local Plugin V1 落點矛盾的 agentsDir / projectAgentsDir
+  assert.equal("agentsDir" in dFallback, false, "MiniMax subagent 落於 plugins/，不應宣告 agentsDir");
+  assert.equal("projectAgentsDir" in dFallback, false, "MiniMax subagent 落於 .minimax/plugins/，不應宣告 projectAgentsDir");
+  assert.equal(dFallback.pluginsDir, join(mavisDir, "plugins"));
+  assert.equal(dFallback.projectPluginsDir, join(fakeProj, ".minimax", "plugins"));
+
+  // S3：user 與 project 定位式不寫死 ~/.minimax 或 cwd，能動態定位 MAVIS_DATA_DIR、--config-root 與專案子目錄
+  const runLocatorExpr = (skillMd, varName, { cwd = scratch, env = {} } = {}) => {
+    const re = new RegExp(`${varName}=\\$\\(node -e "([^"]+)"\\)`);
+    const m = re.exec(skillMd);
+    assert.ok(m, `應包含 ${varName}=$(node -e "...") 定位式`);
+    const r = spawnSync(process.execPath, ["-e", m[1]], { cwd, env: { ...process.env, ...env }, encoding: "utf-8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+
+  // S3a: user scope（預設）於執行期命中 MAVIS_DATA_DIR（且 MINIMAX_DATA_DIR 指向不存在路徑時仍能找到）
+  const mavisMlTarget = join(mavisDir, "plugins", "memory-loop", "hooks", "lib", "project.mjs");
+  mkdirSync(dirname(mavisMlTarget), { recursive: true });
+  writeFileSync(mavisMlTarget, "// stub\n");
+  const userActs = minimaxAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "user",
+    only: ["memory-loop", "skill-forge"],
+    homeDir: fakeHome,
+    env: {},
+  });
+  const mlSkillUser = userActs.find((a) => a.name === "memory-loop").files["skills/memory-add/SKILL.md"];
+  assert.equal(
+    runLocatorExpr(mlSkillUser, "ML", {
+      env: { MINIMAX_DATA_DIR: join(scratch, "no-such"), MAVIS_DATA_DIR: mavisDir },
+    }),
+    mavisMlTarget,
+  );
+
+  // S3b: user scope 傳入 --config-root 時，即使無環境變數亦能定位至該客製根目錄
+  const customSfTarget = join(customCfg, "plugins", "skill-forge");
+  mkdirSync(customSfTarget, { recursive: true });
+  const customActs = minimaxAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "user",
+    only: ["skill-forge"],
+    homeDir: fakeHome,
+    configRoot: customCfg,
+    env: {},
+  });
+  const sfSkillCustom = customActs.find((a) => a.name === "skill-forge").files["skills/skill-audit/SKILL.md"];
+  assert.equal(
+    runLocatorExpr(sfSkillCustom, "SF", { env: { MINIMAX_DATA_DIR: "", MAVIS_DATA_DIR: "" } }),
+    customSfTarget,
+  );
+
+  // S3c: project scope 從專案深層子目錄觸發，仍可向上定位 .minimax/plugins/
+  const projMlTarget = join(fakeProj, ".minimax", "plugins", "memory-loop", "hooks", "lib", "project.mjs");
+  const nestedCwd = join(fakeProj, "packages", "sub");
+  mkdirSync(dirname(projMlTarget), { recursive: true });
+  mkdirSync(nestedCwd, { recursive: true });
+  writeFileSync(projMlTarget, "// stub\n");
+  const projActs = minimaxAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "project",
+    only: ["memory-loop"],
+    homeDir: fakeHome,
+    projectRoot: fakeProj,
+  });
+  const mlSkillProj = projActs.find((a) => a.name === "memory-loop").files["skills/memory-add/SKILL.md"];
+  assert.equal(runLocatorExpr(mlSkillProj, "ML", { cwd: nestedCwd }), projMlTarget);
+
+  // S4：checkContract 補漏（缺失 skill、缺少 manifest.hooks、hooks.json 指向不存在腳本、subagent 含 inline/小寫 agent）
+  const missingSkillDir = join(scratch, "missing-skill");
+  mkdirSync(missingSkillDir, { recursive: true });
+  const cMissingSkill = minimaxAdapter.checkContract(
+    { homeDir: fakeHome, env: {} },
+    [{ id: "minimax:user:skill:cross-review", kind: "skill", name: "cross-review", mode: "copy", targetPath: missingSkillDir }],
+  );
+  assert.ok(cMissingSkill.some((c) => c.severity === "FAIL" && c.message.includes("SKILL.md")));
+
+  const validPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const badPlug = join(scratch, "bad-plug");
+  mkdirSync(join(badPlug, ".minimax-plugin"), { recursive: true });
+  mkdirSync(join(badPlug, "shims"), { recursive: true });
+  mkdirSync(join(badPlug, "hooks"), { recursive: true });
+  writeFileSync(join(badPlug, "icon.png"), validPng);
+  writeFileSync(join(badPlug, "shims", "minimax-hook.mjs"), "// stub\n");
+  writeFileSync(
+    join(badPlug, ".minimax-plugin", "plugin.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      name: "memory-loop",
+      version: "1.0.0",
+      description: "desc",
+      author: "test",
+      icon: "icon.png",
+      category: "Code",
+      exampleQueries: ["run"],
+      apps: [],
+      mcpServers: [],
+      skills: [],
+    }),
+  );
+  // S4a: manifest.hooks 缺失必回 FAIL
+  const cNoHooksManifest = minimaxAdapter.checkContract(
+    { homeDir: fakeHome, env: {} },
+    [{ id: "minimax:user:plugin:memory-loop", kind: "plugin", name: "memory-loop", targetPath: badPlug }],
+  );
+  assert.ok(cNoHooksManifest.some((c) => c.severity === "FAIL" && c.message.includes("manifest.hooks")));
+
+  // S4b: manifest.hooks 存在，但 hooks/hooks.json 引用不存在的鉤子腳本必回 FAIL
+  writeFileSync(
+    join(badPlug, ".minimax-plugin", "plugin.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      name: "memory-loop",
+      version: "1.0.0",
+      description: "desc",
+      author: "test",
+      icon: "icon.png",
+      category: "Code",
+      exampleQueries: ["run"],
+      apps: [],
+      mcpServers: [],
+      skills: [],
+      hooks: ["hooks/hooks.json"],
+    }),
+  );
+  writeFileSync(
+    join(badPlug, "hooks", "hooks.json"),
+    JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              {
+                type: "command",
+                command: 'node "${PLUGIN_ROOT}/shims/minimax-hook.mjs" missing-script',
+                commandWindows: 'node "${PLUGIN_ROOT}\\shims\\minimax-hook.mjs" missing-script',
+                timeout: 5,
+              },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  const cMissingHookScript = minimaxAdapter.checkContract(
+    { homeDir: fakeHome, env: {} },
+    [{ id: "minimax:user:plugin:memory-loop", kind: "plugin", name: "memory-loop", targetPath: badPlug }],
+  );
+  assert.ok(cMissingHookScript.some((c) => c.severity === "FAIL" && c.message.includes("missing-script.mjs")));
+
+  // S4c: subagent inline tools 含 agent 或帶引號 task 必回 FAIL
+  const badSubInline = join(scratch, "bad-sub-inline");
+  mkdirSync(join(badSubInline, ".minimax-plugin"), { recursive: true });
+  mkdirSync(join(badSubInline, "agents"), { recursive: true });
+  writeFileSync(join(badSubInline, "icon.png"), validPng);
+  writeFileSync(
+    join(badSubInline, ".minimax-plugin", "plugin.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      name: "siltloop-agent-researcher",
+      version: "1.0.0",
+      description: "desc",
+      author: "test",
+      icon: "icon.png",
+      category: "Code",
+      exampleQueries: ["run"],
+      apps: [],
+      mcpServers: [],
+      skills: [],
+      agents: ["agents/researcher.md"],
+    }),
+  );
+  writeFileSync(
+    join(badSubInline, "agents", "researcher.md"),
+    '---\nname: researcher\ndescription: x\ntools: [read, "agent"]\n---\nbody\n',
+  );
+  const cBadSubInline = minimaxAdapter.checkContract(
+    { homeDir: fakeHome, env: {} },
+    [{ id: "minimax:user:subagent:researcher", kind: "subagent", name: "researcher", targetPath: badSubInline }],
+  );
+  assert.ok(cBadSubInline.some((c) => c.severity === "FAIL" && c.message.includes("agent")));
+
+  // S5：Task / Agent 工具轉譯（subagent 端剔除並記錄 degraded；shim 端 task→Task、agent→Agent）
+  const tr = translateSubagentToolsForMinimax(["Read", "Task", "Agent", "task", "agent", "Bash"]);
+  assert.deepEqual(tr.mappedTools, ["read", "bash"]);
+  assert.equal(tr.degraded.length, 4);
+  assert.ok(tr.degraded.some((d) => d.includes("tools:Task dropped")));
+  assert.ok(tr.degraded.some((d) => d.includes("tools:Agent dropped")));
+  assert.ok(tr.degraded.some((d) => d.includes("tools:task dropped")));
+  assert.ok(tr.degraded.some((d) => d.includes("tools:agent dropped")));
+
+  assert.equal(mapMinimaxToolToZcode("task"), "Task");
+  assert.equal(mapMinimaxToolToZcode("agent"), "Agent");
+  const pTask = buildMinimaxPayload({ hook_event_name: "PreToolUse", cwd: fakeProj, tool_name: "task" });
+  assert.equal(pTask.tool_name, "Task");
+  assert.equal(pTask.raw_tool_name, "task");
+  const pAgent = buildMinimaxPayload({ hook_event_name: "PreToolUse", cwd: fakeProj, tool_name: "agent" });
+  assert.equal(pAgent.tool_name, "Agent");
+  assert.equal(pAgent.raw_tool_name, "agent");
 });

@@ -80,18 +80,60 @@ function isValidImageFile(filePath) {
   }
 }
 
-function mlLocatorForScope(scope) {
-  if (scope === "project") {
-    return 'ML=$(node -e "process.stdout.write(require(\'path\').resolve(\'.minimax\',\'plugins\',\'memory-loop\',\'hooks\',\'lib\',\'project.mjs\'))")';
-  }
-  return 'ML=$(node -e "process.stdout.write(require(\'path\').join(require(\'os\').homedir(),\'.minimax\',\'plugins\',\'memory-loop\',\'hooks\',\'lib\',\'project.mjs\'))")';
+function jsSingleQuote(str) {
+  return `'${String(str).replace(/\\/g, "/").replace(/'/g, "\\'")}'`;
 }
 
-function sfLocatorForScope(scope) {
-  if (scope === "project") {
-    return 'SF=$(node -e "process.stdout.write(require(\'path\').resolve(\'.minimax\',\'plugins\',\'skill-forge\'))")';
+function isSafeRelPath(rel) {
+  if (typeof rel !== "string" || !rel.trim()) return false;
+  if (rel.startsWith("/") || rel.startsWith("\\") || /^[A-Za-z]:/.test(rel)) return false;
+  const parts = rel.split(/[\\/]/);
+  return !parts.some((seg) => seg === "" || seg === "." || seg === "..");
+}
+
+function extractFrontmatterTools(fm) {
+  const tools = [];
+  const lines = fm.split("\n");
+  let inTools = false;
+  for (const line of lines) {
+    if (inTools) {
+      const mItem = /^\s+-\s+(.+)$/.exec(line);
+      if (mItem) {
+        tools.push(mItem[1].trim().replace(/^["']|["']$/g, ""));
+        continue;
+      }
+      if (/^\s*$/.test(line)) continue;
+      inTools = false;
+    }
+    const mInline = /^tools:\s*\[([^\]]*)\]\s*$/.exec(line);
+    if (mInline) {
+      for (const rawItem of mInline[1].split(",")) {
+        const item = rawItem.trim().replace(/^["']|["']$/g, "");
+        if (item) tools.push(item);
+      }
+      continue;
+    }
+    if (/^tools:\s*$/.test(line)) {
+      inTools = true;
+    }
   }
-  return 'SF=$(node -e "process.stdout.write(require(\'path\').join(require(\'os\').homedir(),\'.minimax\',\'plugins\',\'skill-forge\'))")';
+  return tools;
+}
+
+function mlLocatorForScope(scope, { baseRoot = null, customRoot = false } = {}) {
+  if (scope === "project") {
+    return 'ML=$(node -e "const fs=require(\'fs\'),p=require(\'path\');let d=process.cwd();for(;;){const c=p.join(d,\'.minimax\',\'plugins\',\'memory-loop\',\'hooks\',\'lib\',\'project.mjs\');if(fs.existsSync(c)){process.stdout.write(c);break}const u=p.dirname(d);if(u===d){process.stdout.write(p.resolve(\'.minimax\',\'plugins\',\'memory-loop\',\'hooks\',\'lib\',\'project.mjs\'));break}d=u}")';
+  }
+  const extra = customRoot && baseRoot ? `${jsSingleQuote(baseRoot)},` : "";
+  return `ML=$(node -e "const fs=require('fs'),os=require('os'),p=require('path');const rs=[${extra}process.env.MINIMAX_DATA_DIR,process.env.MAVIS_DATA_DIR,p.join(os.homedir(),'.minimax')].filter(Boolean);const f=rs.map(r=>p.join(r,'plugins','memory-loop','hooks','lib','project.mjs')).find(c=>fs.existsSync(c));process.stdout.write(f||p.join(rs[0],'plugins','memory-loop','hooks','lib','project.mjs'))")`;
+}
+
+function sfLocatorForScope(scope, { baseRoot = null, customRoot = false } = {}) {
+  if (scope === "project") {
+    return 'SF=$(node -e "const fs=require(\'fs\'),p=require(\'path\');let d=process.cwd();for(;;){const c=p.join(d,\'.minimax\',\'plugins\',\'skill-forge\');if(fs.existsSync(c)){process.stdout.write(c);break}const u=p.dirname(d);if(u===d){process.stdout.write(p.resolve(\'.minimax\',\'plugins\',\'skill-forge\'));break}d=u}")';
+  }
+  const extra = customRoot && baseRoot ? `${jsSingleQuote(baseRoot)},` : "";
+  return `SF=$(node -e "const fs=require('fs'),os=require('os'),p=require('path');const rs=[${extra}process.env.MINIMAX_DATA_DIR,process.env.MAVIS_DATA_DIR,p.join(os.homedir(),'.minimax')].filter(Boolean);const f=rs.map(r=>p.join(r,'plugins','skill-forge')).find(c=>fs.existsSync(c));process.stdout.write(f||p.join(rs[0],'plugins','skill-forge'))")`;
 }
 
 function stripFrontmatter(md) {
@@ -101,11 +143,11 @@ function stripFrontmatter(md) {
   return { fm: m[1], body: m[2] };
 }
 
-function renderDegradedCommandSkill({ name, description, commandMd, scope, extraTransform = null }) {
+function renderDegradedCommandSkill({ name, description, commandMd, scope, locatorOpts = {}, extraTransform = null }) {
   const { body } = stripFrontmatter(commandMd);
   let adapted = body
-    .replace(ZCODE_ML_LOCATOR_RE, mlLocatorForScope(scope))
-    .replace(ZCODE_SF_LOCATOR_RE, sfLocatorForScope(scope))
+    .replace(ZCODE_ML_LOCATOR_RE, mlLocatorForScope(scope, locatorOpts))
+    .replace(ZCODE_SF_LOCATOR_RE, sfLocatorForScope(scope, locatorOpts))
     .replace(/\$ARGUMENTS/g, "<使用者提供的參數或內容>");
   if (typeof extraTransform === "function") adapted = extraTransform(adapted);
   return [
@@ -178,7 +220,7 @@ function makeMinimaxManifestJson({
   return `${JSON.stringify(doc, null, 2)}\n`;
 }
 
-function buildMemoryLoopFiles(repoRoot, scope) {
+function buildMemoryLoopFiles(repoRoot, scope, locatorOpts = {}) {
   const srcRoot = join(repoRoot, "plugins", "memory-loop");
   const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
   const files = {};
@@ -222,6 +264,7 @@ function buildMemoryLoopFiles(repoRoot, scope) {
       "Write a durable project fact candidate into .agents/memory/inbox/ at task close-out (MiniMax Code skill adapted from /memory-add).",
     commandMd: addCmd,
     scope,
+    locatorOpts,
   });
   files["skills/memory-loop/SKILL.md"] = renderDegradedCommandSkill({
     name: "memory-loop",
@@ -229,6 +272,7 @@ function buildMemoryLoopFiles(repoRoot, scope) {
       "Distill .agents/memory/inbox/ candidates into MEMORY.md with --dry-run confirmation, or run status/audit/search/archive/view (MiniMax Code skill adapted from /memory-loop).",
     commandMd: loopCmd,
     scope,
+    locatorOpts,
   });
 
   return { version: manifest.version, files, sourceDir: srcRoot };
@@ -295,7 +339,7 @@ function buildProjectGuardrailsFiles(repoRoot, scope) {
   return { version: manifest.version, files, sourceDir: srcRoot };
 }
 
-function buildSkillForgeFiles(repoRoot, scope) {
+function buildSkillForgeFiles(repoRoot, scope, locatorOpts = {}) {
   const srcRoot = join(repoRoot, "plugins", "skill-forge");
   const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
   const files = {};
@@ -402,6 +446,7 @@ function buildSkillForgeFiles(repoRoot, scope) {
       "Distill a reusable project skill into <projectRoot>/.agents/skills/<name>/SKILL.md (or ~/.agents/skills/ for cross-project skills) after multi-step work (MiniMax Code skill adapted from /skill-forge).",
     commandMd: forgeCmd,
     scope,
+    locatorOpts,
     extraTransform: (text) =>
       [
         "> **落點對齊（D-SK1）**：沉澱技能以專案級 `<projectRoot>/.agents/skills/<skill-name>/SKILL.md` 為主落點、全局 `~/.agents/skills/<skill-name>/SKILL.md` 為輔（單層扁平，`SKILL.md` 必為實體檔案）。",
@@ -416,6 +461,7 @@ function buildSkillForgeFiles(repoRoot, scope) {
       "Audit skill library metadata budget, spec compliance, overlap, and description quality (MiniMax Code skill adapted from /skill-audit).",
     commandMd: auditCmd,
     scope,
+    locatorOpts,
     extraTransform: adaptSkillForgeDoc,
   });
 
@@ -465,16 +511,11 @@ function titleCaseName(kebab) {
     .join(" ");
 }
 
-function buildSubagentPluginFiles(repoRoot, subagentName) {
-  const srcPath = join(repoRoot, "subagents", `${subagentName}.md`);
-  const raw = readFileSync(srcPath, "utf-8");
-  const parsed = parseSubagentSource(raw);
-  const name = parsed.name || subagentName;
-
+export function translateSubagentToolsForMinimax(rawTools = []) {
   const mappedTools = [];
   const seenTools = new Set();
   const degraded = [];
-  for (const t of parsed.tools) {
+  for (const t of rawTools) {
     if (Object.prototype.hasOwnProperty.call(ZCODE_TO_MINIMAX_TOOLS, t)) {
       const mapped = ZCODE_TO_MINIMAX_TOOLS[t];
       if (!mapped || mapped.length === 0) {
@@ -487,14 +528,28 @@ function buildSubagentPluginFiles(repoRoot, subagentName) {
           mappedTools.push(m);
         }
       }
-    } else if (t && t.toLowerCase() !== "task") {
+    } else if (t) {
       const lower = t.toLowerCase();
+      if (lower === "task" || lower === "agent") {
+        degraded.push(`tools:${t} dropped (forbidden in MiniMax subagent tools[])`);
+        continue;
+      }
       if (!seenTools.has(lower)) {
         seenTools.add(lower);
         mappedTools.push(lower);
       }
     }
   }
+  return { mappedTools, degraded };
+}
+
+function buildSubagentPluginFiles(repoRoot, subagentName) {
+  const srcPath = join(repoRoot, "subagents", `${subagentName}.md`);
+  const raw = readFileSync(srcPath, "utf-8");
+  const parsed = parseSubagentSource(raw);
+  const name = parsed.name || subagentName;
+
+  const { mappedTools, degraded } = translateSubagentToolsForMinimax(parsed.tools);
   for (const f of parsed.droppedFields) {
     degraded.push(`frontmatter:${f} dropped`);
   }
@@ -561,6 +616,9 @@ function validateMinimaxManifest(manifestPath, subject) {
   const problems = [];
   if (m.schemaVersion !== 1) problems.push("schemaVersion 必須為 1");
   if (typeof m.name !== "string" || !PLUGIN_NAME_RE.test(m.name)) problems.push("name 不符合 MiniMax 命名規則");
+  if (m.displayName !== undefined && (typeof m.displayName !== "string" || !m.displayName.trim())) {
+    problems.push("displayName 必須為非空字串");
+  }
   if (typeof m.version !== "string" || !/^\d+\.\d+\.\d+/.test(m.version)) problems.push("version 非 SemVer");
   if (typeof m.description !== "string" || !m.description.trim()) problems.push("缺少 description");
   if (typeof m.author !== "string" || !m.author.trim()) problems.push("author 必須為非空字串");
@@ -584,7 +642,7 @@ function validateMinimaxManifest(manifestPath, subject) {
   return { checks, manifest: m };
 }
 
-function validateMinimaxHooksJson(hooksPath, subject) {
+function validateMinimaxHooksJson(hooksPath, subject, pluginRoot = null) {
   const checks = [];
   const loaded = readJsonSafe(hooksPath);
   if (!loaded.exists) {
@@ -633,6 +691,20 @@ function validateMinimaxHooksJson(hooksPath, subject) {
         if (h.timeout !== undefined && (!Number.isInteger(h.timeout) || h.timeout < 1 || h.timeout > 10)) {
           checks.push({ severity: "FAIL", subject, message: `hooks/hooks.json 事件 ${ev} timeout 必須為 1–10 秒整數` });
           return checks;
+        }
+        if (pluginRoot) {
+          const mShim = /minimax-hook\.mjs["']?\s+([A-Za-z0-9_-]+)/.exec(h.command);
+          if (mShim) {
+            const hookScript = join(pluginRoot, "hooks", `${mShim[1]}.mjs`);
+            if (!existsSync(hookScript)) {
+              checks.push({
+                severity: "FAIL",
+                subject,
+                message: `hooks/hooks.json 事件 ${ev} 引用不存在的鉤子腳本：hooks/${mShim[1]}.mjs`,
+              });
+              return checks;
+            }
+          }
         }
       }
     }
@@ -721,8 +793,8 @@ export const minimaxAdapter = {
 
     for (const key of ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"]) {
       const val = env?.[key];
-      if (!val) continue;
-      const p = resolve(val);
+      if (typeof val !== "string" || !val.trim()) continue;
+      const p = resolve(val.trim());
       const exists = existsSync(p);
       const selected = !selectedRoot && exists;
       probeTrace.push({
@@ -731,13 +803,13 @@ export const minimaxAdapter = {
         path: p,
         exists,
         selected,
-        ...(!exists ? { note: "env path does not exist, falling back to default_home" } : {}),
+        ...(!exists ? { note: "env path does not exist, trying next candidate" } : {}),
       });
       if (selected) {
         selectedRoot = p;
         resolvedFrom = "env";
+        break;
       }
-      break;
     }
 
     if (!homeExplicit) {
@@ -788,8 +860,8 @@ export const minimaxAdapter = {
       });
     }
 
+    // MiniMax 子代理採 Local Plugin V1 Agent-only 封裝（plugins/siltloop-agent-<name>/），不設獨立 agentsDir
     const pluginsDir = join(selectedRoot, "plugins");
-    const agentsDir = join(selectedRoot, "agents");
     probeTrace.push({
       source: "user_plugins",
       path: pluginsDir,
@@ -810,14 +882,12 @@ export const minimaxAdapter = {
       pluginsDir,
       skillsDir: userSkillsPath,
       nativeSkillsDir: join(selectedRoot, "skills"),
-      agentsDir,
       configYaml: join(selectedRoot, "config.yaml"),
       hooksJson: join(selectedRoot, "hooks.json"),
       ...(projectSkillsPath ? { projectSkillsDir: projectSkillsPath } : {}),
       ...(projectRoot
         ? {
             projectPluginsDir: join(projectRoot, ".minimax", "plugins"),
-            projectAgentsDir: join(projectRoot, ".minimax", "agents"),
             projectHooksJson: join(projectRoot, ".minimax", "hooks.json"),
           }
         : {}),
@@ -839,6 +909,10 @@ export const minimaxAdapter = {
   }) {
     const detected = this.detect({ homeDir, homeExplicit, configRoot, env, projectRoot });
     const baseRoot = scope === "project" ? join(projectRoot, ".minimax") : detected.configRoot;
+    const locatorOpts = {
+      baseRoot,
+      customRoot: scope === "user" && (detected.resolvedFrom === "cli_flag" || detected.resolvedFrom === "cli_home"),
+    };
     const onlySet = only && only.length ? new Set(only) : null;
     const excludeSet = exclude && exclude.length ? new Set(exclude) : null;
     const keep = (name) => (!onlySet || onlySet.has(name)) && (!excludeSet || !excludeSet.has(name));
@@ -847,7 +921,7 @@ export const minimaxAdapter = {
 
     // 1. 3 Plugins（memory-loop / project-guardrails / skill-forge）
     if (keep("memory-loop")) {
-      const built = buildMemoryLoopFiles(repoRoot, scope);
+      const built = buildMemoryLoopFiles(repoRoot, scope, locatorOpts);
       actions.push({
         harness: "minimax",
         scope,
@@ -881,7 +955,7 @@ export const minimaxAdapter = {
     }
 
     if (keep("skill-forge")) {
-      const built = buildSkillForgeFiles(repoRoot, scope);
+      const built = buildSkillForgeFiles(repoRoot, scope, locatorOpts);
       actions.push({
         harness: "minimax",
         scope,
@@ -1002,6 +1076,12 @@ export const minimaxAdapter = {
             subject: e.id,
             message: `MiniMax Code 技能契約合規（${e.mode}）`,
           });
+        } else {
+          checks.push({
+            severity: "FAIL",
+            subject: e.id,
+            message: "缺少 SKILL.md",
+          });
         }
         continue;
       }
@@ -1012,6 +1092,10 @@ export const minimaxAdapter = {
         checks.push(...mChecks);
         if (!manifest) continue;
 
+        if (!isSafeRelPath(manifest.icon)) {
+          checks.push({ severity: "FAIL", subject: e.id, message: `manifest.icon 路徑不合法：${manifest.icon}` });
+          continue;
+        }
         const iconPath = join(e.targetPath, ...manifest.icon.split("/"));
         if (!isValidImageFile(iconPath)) {
           checks.push({ severity: "FAIL", subject: e.id, message: `缺少有效圖示檔：${manifest.icon}` });
@@ -1022,25 +1106,39 @@ export const minimaxAdapter = {
           checks.push({ severity: "FAIL", subject: e.id, message: `manifest.agents 未宣告 ${expectedRel}` });
           continue;
         }
+        const badAgentRels = manifest.agents.filter(
+          (rel) => !isSafeRelPath(rel) || !existsSync(join(e.targetPath, ...rel.split("/"))),
+        );
+        if (badAgentRels.length > 0) {
+          checks.push({
+            severity: "FAIL",
+            subject: e.id,
+            message: `manifest.agents 指向無效或不存在檔案：${badAgentRels.join(", ")}`,
+          });
+          continue;
+        }
         const scopedName = `${manifest.name}:${e.name}`;
         if (scopedName.length > 64) {
           checks.push({ severity: "FAIL", subject: e.id, message: `委派名稱 ${scopedName} 超過 64 字元上限` });
           continue;
         }
         const am = join(e.targetPath, "agents", `${e.name}.md`);
-        if (!existsSync(am)) {
-          checks.push({ severity: "FAIL", subject: e.id, message: `缺少子代理定義檔：${expectedRel}` });
-          continue;
-        }
         const md = readFileSync(am, "utf-8");
         const { fm } = stripFrontmatter(md);
-        const nameOk = new RegExp(`^name:\\s*["']?${e.name}["']?\\s*$`, "m").test(fm) && AGENT_STEM_RE.test(e.name);
+        const nameOk = AGENT_STEM_RE.test(e.name) && new RegExp(`^name:\\s*["']?${e.name}["']?\\s*$`, "m").test(fm);
         const descOk = /^description:\s*\S+/m.test(fm);
-        const hasUpperOrTaskTool = /^\s+-\s+(?:Read|Edit|Write|Bash|Grep|Glob|WebFetch|WebSearch|Skill|Task|task|Agent)\s*$/m.test(fm);
+        const declaredTools = extractFrontmatterTools(fm);
+        const badTools = declaredTools.filter(
+          (t) => /[A-Z]/.test(t) || t === "task" || t === "agent" || !/^[a-z][a-z0-9_-]*$/.test(t),
+        );
         if (!nameOk || !descOk) {
           checks.push({ severity: "FAIL", subject: e.id, message: `${expectedRel} 前言缺少合法 name 或 description` });
-        } else if (hasUpperOrTaskTool) {
-          checks.push({ severity: "FAIL", subject: e.id, message: `${expectedRel} tools 含非 MiniMax 原生小寫工具名或禁用的 task` });
+        } else if (badTools.length > 0) {
+          checks.push({
+            severity: "FAIL",
+            subject: e.id,
+            message: `${expectedRel} tools 含非 MiniMax 原生小寫工具名或禁用的 task/agent：${badTools.join(", ")}`,
+          });
         } else {
           checks.push({
             severity: "PASS",
@@ -1057,6 +1155,10 @@ export const minimaxAdapter = {
         checks.push(...mChecks);
         if (!manifest) continue;
 
+        if (!isSafeRelPath(manifest.icon)) {
+          checks.push({ severity: "FAIL", subject: e.id, message: `manifest.icon 路徑不合法：${manifest.icon}` });
+          continue;
+        }
         const iconPath = join(e.targetPath, ...manifest.icon.split("/"));
         if (!isValidImageFile(iconPath)) {
           checks.push({ severity: "FAIL", subject: e.id, message: `缺少有效圖示檔：${manifest.icon}` });
@@ -1069,13 +1171,26 @@ export const minimaxAdapter = {
           continue;
         }
 
-        const missingSkills = (manifest.skills ?? []).filter((rel) => !existsSync(join(e.targetPath, ...rel.split("/"))));
-        if (missingSkills.length > 0) {
-          checks.push({ severity: "FAIL", subject: e.id, message: `manifest.skills 指向不存在檔案：${missingSkills.join(", ")}` });
+        const badSkills = (manifest.skills ?? []).filter(
+          (rel) => !isSafeRelPath(rel) || !existsSync(join(e.targetPath, ...rel.split("/"))),
+        );
+        if (badSkills.length > 0) {
+          checks.push({ severity: "FAIL", subject: e.id, message: `manifest.skills 指向無效或不存在檔案：${badSkills.join(", ")}` });
           continue;
         }
 
-        checks.push(...validateMinimaxHooksJson(join(e.targetPath, "hooks", "hooks.json"), e.id));
+        if (!Array.isArray(manifest.hooks) || manifest.hooks.length === 0) {
+          checks.push({ severity: "FAIL", subject: e.id, message: "manifest.hooks 未宣告任何鉤子設定檔" });
+          continue;
+        }
+        const badHookRels = manifest.hooks.filter((rel) => !isSafeRelPath(rel));
+        if (badHookRels.length > 0) {
+          checks.push({ severity: "FAIL", subject: e.id, message: `manifest.hooks 路徑不合法：${badHookRels.join(", ")}` });
+          continue;
+        }
+        for (const rel of manifest.hooks) {
+          checks.push(...validateMinimaxHooksJson(join(e.targetPath, ...rel.split("/")), e.id, e.targetPath));
+        }
       }
     }
 
