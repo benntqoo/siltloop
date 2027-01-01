@@ -10,6 +10,10 @@ import { ADAPTERS } from "../src/adapters/index.mjs";
 import { antigravityAdapter } from "../src/adapters/antigravity.mjs";
 import { codexAdapter } from "../src/adapters/codex.mjs";
 import { deepseekAdapter } from "../src/adapters/deepseek.mjs";
+import {
+  ALL_DEGRADED_COMMAND_SKILL_NAMES,
+  replaceOrThrow,
+} from "../src/adapters/degraded-command-skill.mjs";
 import { geminiCliAdapter } from "../src/adapters/gemini-cli.mjs";
 import { minimaxAdapter, translateSubagentToolsForMinimax } from "../src/adapters/minimax.mjs";
 import { opencodeAdapter } from "../src/adapters/opencode.mjs";
@@ -24,6 +28,7 @@ import {
   buildSiltloopPayload as buildDshPayload,
   createDeepSeekCordisPlugin,
   mapDshToolToZcode,
+  runSiltloopHook as runDshSiltloopHook,
 } from "../src/shims/deepseek-cordis-bridge.mjs";
 import {
   buildSiltloopPayload as buildMinimaxPayload,
@@ -34,6 +39,7 @@ import {
   buildSiltloopPayload as buildPiPayload,
   createPiExtension,
   mapPiToolToZcode,
+  runSiltloopHook as runPiSiltloopHook,
 } from "../src/shims/pi-extension-bridge.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -1528,7 +1534,7 @@ test("M5 piAdapter detect / plan / checkContract 與 Pi ExtensionAPI 橋接器�
   });
   assert.equal(dHomeExplicit.resolvedFrom, "cli_home");
 
-  // 2. plan（project scope）：3 Pi extensions + 2 shared skills（junction）+ 4 degraded subagent skills（copy, depth=1）
+  // 2. plan（project scope）：3 Pi extensions + 5 degraded command skills + 2 shared skills（junction）+ 4 degraded subagent skills（copy, depth=1）
   const acts = piAdapter.plan({
     repoRoot: REPO_ROOT,
     scope: "project",
@@ -1537,11 +1543,11 @@ test("M5 piAdapter detect / plan / checkContract 與 Pi ExtensionAPI 橋接器�
     projectRoot: fakeProj,
     env: {},
   });
-  assert.equal(acts.length, 9);
+  assert.equal(acts.length, 14);
   const plugins = acts.filter((a) => a.kind === "plugin");
   const skills = acts.filter((a) => a.kind === "skill");
   assert.equal(plugins.length, 3);
-  assert.equal(skills.length, 6);
+  assert.equal(skills.length, 11);
 
   for (const p of plugins) {
     assert.equal(p.targetPath, join(fakeProj, ".pi", "extensions", p.name));
@@ -1549,6 +1555,20 @@ test("M5 piAdapter detect / plan / checkContract 與 Pi ExtensionAPI 橋接器�
     assert.ok(p.files["package.json"]);
     assert.ok(p.files["shims/pi-extension-bridge.mjs"]);
     assert.ok(p.degraded.some((d) => d.includes("Project Trust")));
+    // S1：插件內不殘留無效 skills/ 子目錄，package.json 不宣告 pi.skills
+    assert.ok(!Object.keys(p.files).some((k) => k.startsWith("skills/")), `Pi 擴充 ${p.name} 不應殘留內嵌 skills/`);
+    const pkg = JSON.parse(p.files["package.json"]);
+    assert.equal(pkg.pi.skills, undefined);
+  }
+
+  for (const cmdName of ALL_DEGRADED_COMMAND_SKILL_NAMES) {
+    const cmdSkill = skills.find((s) => s.name === cmdName);
+    assert.ok(cmdSkill, `S1：缺少降級命令技能 ${cmdName}`);
+    assert.equal(cmdSkill.mode, "copy");
+    assert.equal(cmdSkill.targetPath, join(fakeProj, ".agents", "skills", cmdName));
+    assert.match(cmdSkill.files["SKILL.md"], new RegExp(`^name: ${cmdName}$`, "m"));
+    assert.doesNotMatch(cmdSkill.files["SKILL.md"], /installed_plugins\.json/);
+    assert.doesNotMatch(cmdSkill.files["SKILL.md"], /\$ARGUMENTS/);
   }
 
   const implSkill = skills.find((s) => s.name === "implementer");
@@ -1657,7 +1677,7 @@ test("M5 deepseekAdapter detect / plan / checkContract 與 DeepSeek Cordis 插�
   assert.equal(dshHost.running, true);
   assert.deepEqual(dshHost.matchedProcesses, ["DeepSeek Harness.exe"]);
 
-  // 2. plan（project scope）：3 Cordis plugins（絕不產出 .dsh/hooks.json）+ 2 shared skills + 4 degraded subagent skills
+  // 2. plan（project scope）：3 Cordis plugins（絕不產出 .dsh/hooks.json）+ 5 degraded command skills + 2 shared skills + 4 degraded subagent skills
   const dshActs = deepseekAdapter.plan({
     repoRoot: REPO_ROOT,
     scope: "project",
@@ -1674,7 +1694,7 @@ test("M5 deepseekAdapter detect / plan / checkContract 與 DeepSeek Cordis 插�
     projectRoot: fakeProj,
     env: {},
   });
-  assert.equal(dshActs.length, 9);
+  assert.equal(dshActs.length, 14);
   for (const p of dshActs.filter((a) => a.kind === "plugin")) {
     assert.equal(p.targetPath, join(fakeProj, ".dsh", "plugins", p.name));
     assert.equal(p.files["hooks/hooks.json"], undefined, "DSH 0.4.0-rc.2 不讀 hooks.json，不可產出");
@@ -1682,9 +1702,21 @@ test("M5 deepseekAdapter detect / plan / checkContract 與 DeepSeek Cordis 插�
     assert.ok(p.files["index.mjs"]);
     assert.ok(p.files["cordis.patch.yml"]);
     assert.ok(p.files["shims/deepseek-cordis-bridge.mjs"]);
+    assert.ok(!Object.keys(p.files).some((k) => k.startsWith("skills/")), `DSH 插件 ${p.name} 不應殘留內嵌 skills/`);
   }
 
-  // 關鍵共享契約：pi 與 deepseek 的 4 個降級 subagent skill 產出必須位元組與雜湊完全一致，確保雙開零衝突
+  // 關鍵共享契約（S1）：pi 與 deepseek 的 5 個降級命令技能與 4 個降級 subagent 技能產出必須位元組與雜湊完全一致，確保雙開零衝突
+  for (const cmdName of ALL_DEGRADED_COMMAND_SKILL_NAMES) {
+    const aPi = piActs.find((a) => a.kind === "skill" && a.name === cmdName);
+    const aDsh = dshActs.find((a) => a.kind === "skill" && a.name === cmdName);
+    assert.ok(aPi && aDsh, `S1：pi 與 deepseek 皆應產出降級命令技能 ${cmdName}`);
+    assert.equal(aPi.targetPath, join(fakeProj, ".agents", "skills", cmdName));
+    assert.equal(aPi.targetPath, aDsh.targetPath);
+    assert.equal(aPi.mode, "copy");
+    assert.equal(aDsh.mode, "copy");
+    assert.equal(aPi.sourceSha256, aDsh.sourceSha256);
+    assert.equal(aPi.renderedSha256, aDsh.renderedSha256);
+  }
   for (const sub of ["implementer", "researcher", "spec-reviewer", "standards-reviewer"]) {
     const aPi = piActs.find((a) => a.name === sub);
     const aDsh = dshActs.find((a) => a.name === sub);
@@ -1759,4 +1791,243 @@ test("M5 deepseekAdapter detect / plan / checkContract 與 DeepSeek Cordis 插�
   );
   assert.ok(cDsh.some((c) => c.severity === "WARN" && c.message.includes(".dsh/hooks.json")));
   assert.ok(cDsh.some((c) => c.severity === "FAIL" && c.message.includes("package.json")));
+});
+
+test("M5 審查修復 S2-S5：post-execute next() 單次、SessionStart 狀態 Map、Pi Stop 防重入、replace 命中驗證與真實子進程 fail-open", async () => {
+  const scratch = tmp("inst-m5-s2s5-");
+  const projA = join(scratch, "proj-a");
+  const projB = join(scratch, "proj-b");
+  mkdirSync(projA, { recursive: true });
+  mkdirSync(projB, { recursive: true });
+
+  // --- S2：DeepSeek tools/post-execute next() 單次呼叫（下游拋錯不可二次呼叫；鉤子拋錯仍只呼叫一次；block 時零次） ---
+  {
+    const listeners = new Map();
+    const fakeCtx = { on: (ev, fn) => listeners.set(ev, fn) };
+    let hookBehavior = "ok";
+    const plugin = createDeepSeekCordisPlugin({
+      pluginName: "s2-demo",
+      pluginRoot: scratch,
+      hooks: { SessionStart: ["s1"], PostToolUse: ["p1"] },
+      runHook: (name) => {
+        if (name === "s1") return { hookSpecificOutput: { additionalContext: "CTX_S2" } };
+        if (hookBehavior === "throw") throw new Error("hook exploded");
+        if (hookBehavior === "block") return { decision: "block", reason: "BLOCK_IT" };
+        return { hookSpecificOutput: { additionalContext: "POST_S2" } };
+      },
+    });
+    plugin.apply(fakeCtx, { cwd: projA });
+    const postFn = listeners.get("tools/post-execute");
+
+    // S2a：下游 next() 拋錯時，next() 僅被呼叫 1 次，且錯誤正常向外拋出
+    let nextCalls = 0;
+    await assert.rejects(
+      () =>
+        postFn({ name: "read", sessionId: "s2-err" }, { content: [] }, async () => {
+          nextCalls += 1;
+          throw new Error("downstream boom");
+        }),
+      /downstream boom/,
+    );
+    assert.equal(nextCalls, 1, "S2：下游 next() 拋錯時絕不可在 catch 中二次呼叫 next()");
+
+    // S2b：siltloop 鉤子本身拋錯時 fail-open 並呼叫 next() 恰好 1 次
+    hookBehavior = "throw";
+    let nextCallsThrow = 0;
+    const resThrow = await postFn({ name: "read", sessionId: "s2-hook-err" }, { content: [] }, async () => {
+      nextCallsThrow += 1;
+      return { kind: "accept" };
+    });
+    assert.equal(nextCallsThrow, 1, "S2：鉤子拋錯時仍應呼叫 next() 恰好 1 次");
+    assert.equal(resThrow.kind, "accept");
+
+    // S2c：PostToolUse 回 block 時不呼叫 next()
+    hookBehavior = "block";
+    let nextCallsBlock = 0;
+    const resBlock = await postFn({ name: "read", sessionId: "s2-block" }, { content: [] }, async () => {
+      nextCallsBlock += 1;
+      return { kind: "accept" };
+    });
+    assert.equal(nextCallsBlock, 0);
+    assert.equal(resBlock.kind, "block");
+  }
+
+  // --- S3：SessionStart 狀態 Map 多會話隔離（Pi 與 DeepSeek 兩側皆驗證） ---
+  {
+    // DeepSeek 多會話隔離
+    const dshListeners = new Map();
+    const dshPlugin = createDeepSeekCordisPlugin({
+      pluginName: "s3-dsh",
+      pluginRoot: scratch,
+      hooks: { SessionStart: ["s1"] },
+      runHook: (_name, _root, payload) => ({
+        hookSpecificOutput: { additionalContext: `DSH_CTX:${payload.session_id || payload.cwd}` },
+      }),
+    });
+    dshPlugin.apply({ on: (ev, fn) => dshListeners.set(ev, fn) }, { cwd: projA });
+    const postFn = dshListeners.get("tools/post-execute");
+    const ssFn = dshListeners.get("session.start");
+
+    ssFn({ sessionId: "sess-A", cwd: projA });
+    ssFn({ sessionId: "sess-B", cwd: projB });
+
+    const rA1 = await postFn({ name: "read", sessionId: "sess-A", cwd: projA }, {}, async () => ({ kind: "accept" }));
+    assert.deepEqual(rA1.additionalContexts, ["DSH_CTX:sess-A"]);
+    const rB1 = await postFn({ name: "read", sessionId: "sess-B", cwd: projB }, {}, async () => ({ kind: "accept" }));
+    assert.deepEqual(rB1.additionalContexts, ["DSH_CTX:sess-B"]);
+    // 各自第二次呼叫不再重複注入
+    const rA2 = await postFn({ name: "read", sessionId: "sess-A", cwd: projA }, {}, async () => ({ kind: "accept" }));
+    assert.equal(rA2.additionalContexts, undefined);
+    // 未先觸發 session.start 的第三個會話仍會獨立惰性收集
+    const rC1 = await postFn({ name: "read", sessionId: "sess-C", cwd: projA }, {}, async () => ({ kind: "accept" }));
+    assert.deepEqual(rC1.additionalContexts, ["DSH_CTX:sess-C"]);
+
+    // Pi 多會話隔離
+    const piHandlers = new Map();
+    const piExt = createPiExtension({
+      pluginName: "s3-pi",
+      pluginRoot: scratch,
+      hooks: { SessionStart: ["s1"] },
+      runHook: (_name, _root, payload) => ({
+        hookSpecificOutput: { additionalContext: `PI_CTX:${payload.session_id || payload.cwd}` },
+      }),
+    });
+    piExt({ on: (ev, fn) => piHandlers.set(ev, fn), registerCommand: () => {} });
+
+    piHandlers.get("session_start")({ reason: "startup" }, { cwd: projA, sessionId: "pi-A" });
+    piHandlers.get("session_start")({ reason: "startup" }, { cwd: projB, sessionId: "pi-B" });
+
+    const pA1 = piHandlers.get("before_agent_start")({ prompt: "a1" }, { cwd: projA, sessionId: "pi-A" });
+    assert.equal(pA1.message.content, "PI_CTX:pi-A");
+    const pB1 = piHandlers.get("before_agent_start")({ prompt: "b1" }, { cwd: projB, sessionId: "pi-B" });
+    assert.equal(pB1.message.content, "PI_CTX:pi-B");
+    assert.equal(piHandlers.get("before_agent_start")({ prompt: "a2" }, { cwd: projA, sessionId: "pi-A" }), undefined);
+    // 惰性初始化第三個會話
+    const pC1 = piHandlers.get("before_agent_start")({ prompt: "c1" }, { cwd: projA, sessionId: "pi-C" });
+    assert.equal(pC1.message.content, "PI_CTX:pi-C");
+  }
+
+  // --- S4：Pi Stop（agent_before_settle）防重入 ---
+  {
+    const piHandlers = new Map();
+    let stopHookCalls = 0;
+    const piExt = createPiExtension({
+      pluginName: "s4-stop",
+      pluginRoot: scratch,
+      hooks: { Stop: ["st1"] },
+      runHook: (_name, _root, payload) => {
+        stopHookCalls += 1;
+        assert.equal(payload.stop_hook_active, false, "進入真實 Stop 鉤子時 stop_hook_active 應為 false");
+        return { decision: "block", reason: "DISTILL_NOW" };
+      },
+    });
+    piExt({ on: (ev, fn) => piHandlers.set(ev, fn), registerCommand: () => {} });
+    const settle = piHandlers.get("agent_before_settle");
+
+    // 第 1 次結算：觸發 block + continue: true
+    const s1 = settle({ outcome: "completed", context: { contextMessages: [{ role: "assistant", content: "done" }] } }, { cwd: projA, sessionId: "stop-1" });
+    assert.equal(s1.continue, true);
+    assert.equal(stopHookCalls, 1);
+
+    // 第 2 次結算（同一會話的續行輪）：防重入短路，直接放行且不再呼叫 Stop 鉤子
+    const s2 = settle({ outcome: "completed", context: { contextMessages: [{ role: "assistant", content: "explained" }] } }, { cwd: projA, sessionId: "stop-1" });
+    assert.equal(s2, undefined, "S4：續行輪結算必須直接放行防止無限迴圈");
+    assert.equal(stopHookCalls, 1);
+
+    // 第 3 次結算（新的使用者回合）：旗標已重置，可再次正常觸發
+    const s3 = settle({ outcome: "completed", context: { contextMessages: [{ role: "user", content: "next" }, { role: "assistant", content: "done2" }] } }, { cwd: projA, sessionId: "stop-1" });
+    assert.equal(s3.continue, true);
+    assert.equal(stopHookCalls, 2);
+
+    // 顯式 event.stop_hook_active=true 或本輪已含同 customType 的 custom_message 亦立即放行
+    const s4 = settle({ outcome: "completed", stop_hook_active: true }, { cwd: projA, sessionId: "stop-2" });
+    assert.equal(s4, undefined);
+    const s5 = settle(
+      {
+        outcome: "completed",
+        context: {
+          contextMessages: [
+            { role: "user", content: "hi" },
+            { type: "custom_message", customType: "siltloop:s4-stop:stop", content: "DISTILL_NOW" },
+            { role: "assistant", content: "ok" },
+          ],
+        },
+      },
+      { cwd: projA, sessionId: "stop-3" },
+    );
+    assert.equal(s5, undefined);
+    assert.equal(stopHookCalls, 2);
+  }
+
+  // --- S5a：replaceOrThrow 命中驗證（未命中必拋錯，防止靜默退化） ---
+  assert.equal(replaceOrThrow("hello .zcode/skills", /\.zcode\/skills/, ".agents/skills", "ok"), "hello .agents/skills");
+  assert.throws(
+    () => replaceOrThrow("no match here", /\.zcode\/skills/, ".agents/skills", "missing-target"),
+    /replaceOrThrow failed.*missing-target/,
+  );
+  assert.throws(
+    () => replaceOrThrow("same text", /same text/, "same text", "no-op"),
+    /output unchanged.*no-op/,
+  );
+
+  // 模擬上游 skill-forge 鉤子改版導致目標字串消失 → piAdapter 與 deepseekAdapter 皆必立即拋錯而非靜默產出壞檔
+  const brokenRepo = join(scratch, "broken-repo");
+  cpSync(join(REPO_ROOT, "plugins", "skill-forge"), join(brokenRepo, "plugins", "skill-forge"), { recursive: true });
+  cpSync(join(REPO_ROOT, "src", "shims"), join(brokenRepo, "src", "shims"), { recursive: true });
+  writeFileSync(join(brokenRepo, "plugins", "skill-forge", "hooks", "session-skill-rules.mjs"), "// mutated upstream without target\n");
+  assert.throws(
+    () => piAdapter.plan({ repoRoot: brokenRepo, scope: "project", only: ["skill-forge"], homeDir: scratch, projectRoot: projA }),
+    /replaceOrThrow failed.*session-skill-rules/,
+  );
+  assert.throws(
+    () => deepseekAdapter.plan({ repoRoot: brokenRepo, scope: "project", only: ["skill-forge"], homeDir: scratch, projectRoot: projA }),
+    /replaceOrThrow failed.*session-skill-rules/,
+  );
+
+  // --- S5b：真實子進程 fail-open 測試（Pi 與 DeepSeek 兩條橋接器：broken / missing / timeout / invalid JSON） ---
+  const fakePlugin = join(scratch, "fail-open-plug");
+  mkdirSync(join(fakePlugin, "hooks"), { recursive: true });
+  writeFileSync(
+    join(fakePlugin, "hooks", "broken.mjs"),
+    'process.stdout.write(JSON.stringify({hookSpecificOutput:{additionalContext:"leak"}})); process.stderr.write("err"); process.exit(1);\n',
+  );
+  writeFileSync(join(fakePlugin, "hooks", "slow.mjs"), "setTimeout(() => {}, 5000);\n");
+  writeFileSync(join(fakePlugin, "hooks", "bad-json.mjs"), 'process.stdout.write("{not-valid-json");\n');
+
+  const logFile = join(scratch, "shim-fail-open.log");
+  const prevDebug = process.env.HARNESS_SHIM_DEBUG;
+  const prevLog = process.env.HARNESS_SHIM_LOG;
+  process.env.HARNESS_SHIM_DEBUG = "1";
+  process.env.HARNESS_SHIM_LOG = logFile;
+  try {
+    for (const [label, runner] of [
+      ["pi", runPiSiltloopHook],
+      ["deepseek", runDshSiltloopHook],
+    ]) {
+      assert.equal(runner("broken", fakePlugin, { hook_event_name: "SessionStart", cwd: projA }), null, `${label} broken must fail-open`);
+      assert.equal(runner("no-such-hook", fakePlugin, { hook_event_name: "SessionStart", cwd: projA }), null, `${label} missing must fail-open`);
+      assert.equal(
+        runner("slow", fakePlugin, { hook_event_name: "SessionStart", cwd: projA }, { timeoutMs: 120 }),
+        null,
+        `${label} timeout must fail-open`,
+      );
+      assert.equal(runner("bad-json", fakePlugin, { hook_event_name: "SessionStart", cwd: projA }), null, `${label} bad-json must fail-open`);
+    }
+  } finally {
+    if (prevDebug === undefined) delete process.env.HARNESS_SHIM_DEBUG;
+    else process.env.HARNESS_SHIM_DEBUG = prevDebug;
+    if (prevLog === undefined) delete process.env.HARNESS_SHIM_LOG;
+    else process.env.HARNESS_SHIM_LOG = prevLog;
+  }
+
+  const logLines = readFileSync(logFile, "utf-8")
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => JSON.parse(l));
+  assert.equal(logLines.length, 8, "兩條橋接器各 4 種 fail-open 場景應各記一筆診斷日誌");
+  const reasons = logLines.map((x) => x.reason);
+  assert.equal(reasons.filter((r) => r === "child_failed").length, 2);
+  assert.equal(reasons.filter((r) => r === "hook_not_found").length, 2);
+  assert.equal(reasons.filter((r) => r === "timeout").length, 2);
+  assert.equal(reasons.filter((r) => r === "exception").length, 2);
 });

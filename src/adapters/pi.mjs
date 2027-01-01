@@ -7,12 +7,13 @@ import { inspectConfigRoot } from "../core/fs-ops.mjs";
 import { hashDirectory, hashFileMap, walkRelativeFiles } from "../core/hash.mjs";
 import { planSkillAction, resolveSkillTargetDir } from "../core/planner.mjs";
 import { STANDARD_SKILLS } from "./skills-adapter.mjs";
+import {
+  ALL_DEGRADED_COMMAND_SKILL_NAMES,
+  DEGRADED_COMMAND_SKILLS,
+  planDegradedCommandSkillAction,
+  replaceOrThrow,
+} from "./degraded-command-skill.mjs";
 import { SUBAGENT_NAMES, planDegradedSubagentSkillAction } from "./subagent-skill.mjs";
-
-const ZCODE_ML_LOCATOR_RE =
-  /ML=\$\(node -e "[^"]*installed_plugins\.json[^"]*"\)\/hooks\/lib\/project\.mjs/g;
-const ZCODE_SF_LOCATOR_RE =
-  /SF=\$\(node -e "[^"]*installed_plugins\.json[^"]*"\)/g;
 
 function findCliOnPath(cliName, env = process.env, platform = process.platform) {
   const rawPath = env?.PATH ?? env?.Path ?? "";
@@ -27,53 +28,6 @@ function findCliOnPath(cliName, env = process.env, platform = process.platform) 
     }
   }
   return null;
-}
-
-function jsSingleQuote(str) {
-  return `'${String(str).replace(/\\/g, "/").replace(/'/g, "\\'")}'`;
-}
-
-function mlLocatorForScope(scope, { baseRoot = null, customRoot = false } = {}) {
-  if (scope === "project") {
-    return 'ML=$(node -e "const fs=require(\'fs\'),p=require(\'path\');let d=process.cwd();for(;;){const c=p.join(d,\'.pi\',\'extensions\',\'memory-loop\',\'hooks\',\'lib\',\'project.mjs\');if(fs.existsSync(c)){process.stdout.write(c);break}const u=p.dirname(d);if(u===d){process.stdout.write(p.resolve(\'.pi\',\'extensions\',\'memory-loop\',\'hooks\',\'lib\',\'project.mjs\'));break}d=u}")';
-  }
-  const extra = customRoot && baseRoot ? `${jsSingleQuote(baseRoot)},` : "";
-  return `ML=$(node -e "const fs=require('fs'),os=require('os'),p=require('path');const rs=[${extra}process.env.PI_CODING_AGENT_DIR,p.join(os.homedir(),'.pi','agent')].filter(Boolean);const f=rs.map(r=>p.join(r,'extensions','memory-loop','hooks','lib','project.mjs')).find(c=>fs.existsSync(c));process.stdout.write(f||p.join(rs[0],'extensions','memory-loop','hooks','lib','project.mjs'))")`;
-}
-
-function sfLocatorForScope(scope, { baseRoot = null, customRoot = false } = {}) {
-  if (scope === "project") {
-    return 'SF=$(node -e "const fs=require(\'fs\'),p=require(\'path\');let d=process.cwd();for(;;){const c=p.join(d,\'.pi\',\'extensions\',\'skill-forge\');if(fs.existsSync(c)){process.stdout.write(c);break}const u=p.dirname(d);if(u===d){process.stdout.write(p.resolve(\'.pi\',\'extensions\',\'skill-forge\'));break}d=u}")';
-  }
-  const extra = customRoot && baseRoot ? `${jsSingleQuote(baseRoot)},` : "";
-  return `SF=$(node -e "const fs=require('fs'),os=require('os'),p=require('path');const rs=[${extra}process.env.PI_CODING_AGENT_DIR,p.join(os.homedir(),'.pi','agent')].filter(Boolean);const f=rs.map(r=>p.join(r,'extensions','skill-forge')).find(c=>fs.existsSync(c));process.stdout.write(f||p.join(rs[0],'extensions','skill-forge'))")`;
-}
-
-function stripFrontmatter(md) {
-  const norm = md.replace(/\r\n/g, "\n");
-  const m = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(norm);
-  if (!m) return { fm: "", body: norm };
-  return { fm: m[1], body: m[2] };
-}
-
-function renderDegradedCommandSkill({ name, description, commandMd, scope, locatorOpts = {}, extraTransform = null }) {
-  const { body } = stripFrontmatter(commandMd);
-  let adapted = body
-    .replace(ZCODE_ML_LOCATOR_RE, mlLocatorForScope(scope, locatorOpts))
-    .replace(ZCODE_SF_LOCATOR_RE, sfLocatorForScope(scope, locatorOpts))
-    .replace(/\$ARGUMENTS/g, "<使用者提供的參數或內容>");
-  if (typeof extraTransform === "function") adapted = extraTransform(adapted);
-  return [
-    "---",
-    `name: ${name}`,
-    `description: ${JSON.stringify(description)}`,
-    "---",
-    "",
-    `> 本技能由 \`siltloop\` 的 \`/${name}\` 命令適配至 Pi（\`scope=${scope}\`）。`,
-    "",
-    adapted.trim(),
-    "",
-  ].join("\n");
 }
 
 function copyHooksAndBridge(files, srcRoot, repoRoot) {
@@ -107,7 +61,7 @@ function renderPiExtensionEntry({ pluginName, hooks, commandDescription }) {
   ].join("\n");
 }
 
-function renderPiPackageJson({ name, version, description, skills = [] }) {
+function renderPiPackageJson({ name, version, description }) {
   return `${JSON.stringify(
     {
       name: `@siltloop/pi-${name}`,
@@ -116,7 +70,6 @@ function renderPiPackageJson({ name, version, description, skills = [] }) {
       type: "module",
       pi: {
         extensions: ["./index.js"],
-        ...(skills.length > 0 ? { skills } : {}),
       },
     },
     null,
@@ -124,7 +77,7 @@ function renderPiPackageJson({ name, version, description, skills = [] }) {
   )}\n`;
 }
 
-function buildMemoryLoopFiles(repoRoot, scope, locatorOpts = {}) {
+function buildMemoryLoopFiles(repoRoot) {
   const srcRoot = join(repoRoot, "plugins", "memory-loop");
   const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
   const files = {};
@@ -134,7 +87,6 @@ function buildMemoryLoopFiles(repoRoot, scope, locatorOpts = {}) {
     name: "memory-loop",
     version: manifest.version,
     description: manifest.description,
-    skills: ["./skills"],
   });
   files["index.js"] = renderPiExtensionEntry({
     pluginName: "memory-loop",
@@ -142,29 +94,10 @@ function buildMemoryLoopFiles(repoRoot, scope, locatorOpts = {}) {
     commandDescription: "siltloop memory-loop Pi extension bridge (SessionStart: recall-memory)",
   });
 
-  const addCmd = readFileSync(join(srcRoot, "commands", "memory-add.md"), "utf-8");
-  const loopCmd = readFileSync(join(srcRoot, "commands", "memory-loop.md"), "utf-8");
-  files["skills/memory-add/SKILL.md"] = renderDegradedCommandSkill({
-    name: "memory-add",
-    description:
-      "Write a durable project fact candidate into .agents/memory/inbox/ at task close-out (Pi skill adapted from /memory-add).",
-    commandMd: addCmd,
-    scope,
-    locatorOpts,
-  });
-  files["skills/memory-loop/SKILL.md"] = renderDegradedCommandSkill({
-    name: "memory-loop",
-    description:
-      "Distill .agents/memory/inbox/ candidates into MEMORY.md with --dry-run confirmation, or run status/audit/search/archive/view (Pi skill adapted from /memory-loop).",
-    commandMd: loopCmd,
-    scope,
-    locatorOpts,
-  });
-
   return { version: manifest.version, files, sourceDir: srcRoot };
 }
 
-function buildProjectGuardrailsFiles(repoRoot, scope) {
+function buildProjectGuardrailsFiles(repoRoot) {
   const srcRoot = join(repoRoot, "plugins", "project-guardrails");
   const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
   const files = {};
@@ -174,7 +107,6 @@ function buildProjectGuardrailsFiles(repoRoot, scope) {
     name: "project-guardrails",
     version: manifest.version,
     description: manifest.description,
-    skills: ["./skills"],
   });
   files["index.js"] = renderPiExtensionEntry({
     pluginName: "project-guardrails",
@@ -186,65 +118,71 @@ function buildProjectGuardrailsFiles(repoRoot, scope) {
       "siltloop project-guardrails Pi extension bridge (SessionStart + PreToolUse tool_call guard)",
   });
 
-  const guardCmd = readFileSync(join(srcRoot, "commands", "guardrails.md"), "utf-8");
-  files["skills/guardrails/SKILL.md"] = renderDegradedCommandSkill({
-    name: "guardrails",
-    description:
-      "Manage per-project guardrails.json (init, check, or append context/tool rules) in .agents/guardrails.json (Pi skill adapted from /guardrails).",
-    commandMd: guardCmd,
-    scope,
-    extraTransform: (text) =>
-      [
-        "> **Pi 工具名說明**：本擴充的 `pi-extension-bridge.mjs` 會將 Pi 小寫內建工具名（`bash` / `powershell` / `read` / `write` / `edit` / `grep` / `find` / `ls`）正規化為標準規則工具名（`Bash` / `Read` / `Write` / `Edit` / `Grep` / `Glob`），並保留 `raw_tool_name` 一併比對。",
-        "",
-        text,
-      ].join("\n"),
-  });
-
   return { version: manifest.version, files, sourceDir: srcRoot };
 }
 
-function buildSkillForgeFiles(repoRoot, scope, locatorOpts = {}) {
+function buildSkillForgeFiles(repoRoot) {
   const srcRoot = join(repoRoot, "plugins", "skill-forge");
   const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
   const files = {};
 
   copyHooksAndBridge(files, srcRoot, repoRoot);
 
-  // 對齊 D-SK1：.agents/skills/
-  if (files["hooks/lib/project.mjs"]) {
-    files["hooks/lib/project.mjs"] = Buffer.from(
-      files["hooks/lib/project.mjs"]
-        .toString("utf-8")
-        .replace(/join\(root,\s*"\.zcode",\s*"skills"\)/g, 'join(root, ".agents", "skills")')
-        .replace(/join\(homedir\(\),\s*"\.zcode",\s*"skills"\)/g, 'join(homedir(), ".agents", "skills")'),
-      "utf-8",
-    );
+  // 對齊 D-SK1：.agents/skills/（S5：必填替換皆經 replaceOrThrow 驗證命中）
+  if (!files["hooks/lib/project.mjs"]) {
+    throw new Error("[siltloop] pi skill-forge missing hooks/lib/project.mjs");
   }
-  if (files["hooks/session-skill-rules.mjs"]) {
-    files["hooks/session-skill-rules.mjs"] = Buffer.from(
-      files["hooks/session-skill-rules.mjs"]
-        .toString("utf-8")
-        .replace(/"~\/\.zcode\/skills"/g, '"~/.agents/skills"'),
-      "utf-8",
-    );
+  let projectJs = files["hooks/lib/project.mjs"].toString("utf-8");
+  projectJs = replaceOrThrow(
+    projectJs,
+    /join\(root,\s*"\.zcode",\s*"skills"\)/g,
+    'join(root, ".agents", "skills")',
+    "pi:skill-forge:project.mjs:root_skills",
+  );
+  projectJs = replaceOrThrow(
+    projectJs,
+    /join\(homedir\(\),\s*"\.zcode",\s*"skills"\)/g,
+    'join(homedir(), ".agents", "skills")',
+    "pi:skill-forge:project.mjs:user_skills",
+  );
+  files["hooks/lib/project.mjs"] = Buffer.from(projectJs, "utf-8");
+
+  if (!files["hooks/session-skill-rules.mjs"]) {
+    throw new Error("[siltloop] pi skill-forge missing hooks/session-skill-rules.mjs");
   }
-  if (files["hooks/stop-skill-nudge.mjs"]) {
-    files["hooks/stop-skill-nudge.mjs"] = Buffer.from(
-      files["hooks/stop-skill-nudge.mjs"]
-        .toString("utf-8")
-        .replace(
-          /\/SKILL\\\.md\|\\\.zcode\[\\\\\/\]\(\?:skills\|commands\)\|/g,
-          "/SKILL\\.md|\\.(?:agents|pi|zcode)[\\\\/](?:skills|commands)|",
-        )
-        .replace(
-          /const commandsDirForMsg = join\(target\.root,\s*"\.zcode",\s*"commands"\)\.replace\(\/\\\\\/g,\s*"\/"\);/,
-          'const commandsDirForMsg = join(target.root, ".agents", "skills").replace(/\\\\/g, "/");',
-        )
-        .replace(/~\/\.zcode\/skills\//g, "~/.agents/skills/"),
-      "utf-8",
-    );
+  files["hooks/session-skill-rules.mjs"] = Buffer.from(
+    replaceOrThrow(
+      files["hooks/session-skill-rules.mjs"].toString("utf-8"),
+      /"~\/\.zcode\/skills"/g,
+      '"~/.agents/skills"',
+      "pi:skill-forge:session-skill-rules.mjs:user_skills",
+    ),
+    "utf-8",
+  );
+
+  if (!files["hooks/stop-skill-nudge.mjs"]) {
+    throw new Error("[siltloop] pi skill-forge missing hooks/stop-skill-nudge.mjs");
   }
+  let stopJs = files["hooks/stop-skill-nudge.mjs"].toString("utf-8");
+  stopJs = replaceOrThrow(
+    stopJs,
+    /\/SKILL\\\.md\|\\\.zcode\[\\\\\/\]\(\?:skills\|commands\)\|/g,
+    "/SKILL\\.md|\\.(?:agents|pi|zcode)[\\\\/](?:skills|commands)|",
+    "pi:skill-forge:stop-skill-nudge.mjs:already_distilled_re",
+  );
+  stopJs = replaceOrThrow(
+    stopJs,
+    /const commandsDirForMsg = join\(target\.root,\s*"\.zcode",\s*"commands"\)\.replace\(\/\\\\\/g,\s*"\/"\);/,
+    'const commandsDirForMsg = join(target.root, ".agents", "skills").replace(/\\\\/g, "/");',
+    "pi:skill-forge:stop-skill-nudge.mjs:commands_dir",
+  );
+  stopJs = replaceOrThrow(
+    stopJs,
+    /~\/\.zcode\/skills\//g,
+    "~/.agents/skills/",
+    "pi:skill-forge:stop-skill-nudge.mjs:user_skills_hint",
+  );
+  files["hooks/stop-skill-nudge.mjs"] = Buffer.from(stopJs, "utf-8");
 
   const scriptsDir = join(srcRoot, "scripts");
   if (existsSync(scriptsDir)) {
@@ -257,7 +195,6 @@ function buildSkillForgeFiles(repoRoot, scope, locatorOpts = {}) {
     name: "skill-forge",
     version: manifest.version,
     description: manifest.description,
-    skills: ["./skills"],
   });
   files["index.js"] = renderPiExtensionEntry({
     pluginName: "skill-forge",
@@ -269,41 +206,6 @@ function buildSkillForgeFiles(repoRoot, scope, locatorOpts = {}) {
       "siltloop skill-forge Pi extension bridge (SessionStart + Stop via agent_before_settle)",
   });
 
-  const adaptSkillForgeDoc = (text) =>
-    text
-      .replace(/~\/\.zcode\/skills\/?/g, (m) => (m.endsWith("/") ? "~/.agents/skills/" : "~/.agents/skills"))
-      .replace(/\.zcode\/skills\/?/g, (m) => (m.endsWith("/") ? ".agents/skills/" : ".agents/skills"))
-      .replace(/\.zcode\/commands\/?/g, ".agents/skills/")
-      .replace(/~\/\.zcode\/cli\/config\.json/g, "~/.pi/agent/settings.json（ZCode 專用預算配置項在 Pi 不適用）");
-
-  const forgeCmd = readFileSync(join(srcRoot, "commands", "skill-forge.md"), "utf-8");
-  const auditCmd = readFileSync(join(srcRoot, "commands", "skill-audit.md"), "utf-8");
-
-  files["skills/skill-forge/SKILL.md"] = renderDegradedCommandSkill({
-    name: "skill-forge",
-    description:
-      "Distill a reusable project skill into <projectRoot>/.agents/skills/<name>/SKILL.md (or ~/.agents/skills/) after multi-step work (Pi skill adapted from /skill-forge).",
-    commandMd: forgeCmd,
-    scope,
-    locatorOpts,
-    extraTransform: (text) =>
-      [
-        "> **落點對齊（D-SK1）**：沉澱技能以專案級 `<projectRoot>/.agents/skills/<skill-name>/SKILL.md` 為主落點、全局 `~/.agents/skills/<skill-name>/SKILL.md` 為輔（Pi 專案級資源受 Project Trust 保護，需 `/trust` 或 `--approve`）。",
-        "",
-        adaptSkillForgeDoc(text),
-      ].join("\n"),
-  });
-
-  files["skills/skill-audit/SKILL.md"] = renderDegradedCommandSkill({
-    name: "skill-audit",
-    description:
-      "Audit skill library metadata budget, spec compliance, overlap, and description quality (Pi skill adapted from /skill-audit).",
-    commandMd: auditCmd,
-    scope,
-    locatorOpts,
-    extraTransform: adaptSkillForgeDoc,
-  });
-
   return { version: manifest.version, files, sourceDir: srcRoot };
 }
 
@@ -311,13 +213,16 @@ export const piAdapter = {
   id: "pi",
   displayName: "Pi Coding Agent",
   tier: "tier2",
-  knownComponents: [
-    "memory-loop",
-    "project-guardrails",
-    "skill-forge",
-    ...STANDARD_SKILLS.map((s) => s.name),
-    ...SUBAGENT_NAMES,
-  ],
+  knownComponents: Array.from(
+    new Set([
+      "memory-loop",
+      "project-guardrails",
+      "skill-forge",
+      ...ALL_DEGRADED_COMMAND_SKILL_NAMES,
+      ...STANDARD_SKILLS.map((s) => s.name),
+      ...SUBAGENT_NAMES,
+    ]),
+  ),
   capabilities: {
     plugins: true,
     hookEvents: ["SessionStart", "PreToolUse", "PostToolUse", "Stop"],
@@ -474,13 +379,11 @@ export const piAdapter = {
   }) {
     const detected = this.detect({ homeDir, homeExplicit, configRoot, env, projectRoot });
     const baseRoot = scope === "project" ? join(projectRoot, ".pi") : detected.configRoot;
-    const locatorOpts = {
-      baseRoot,
-      customRoot: scope === "user" && (detected.resolvedFrom === "cli_flag" || detected.resolvedFrom === "cli_home"),
-    };
     const onlySet = only && only.length ? new Set(only) : null;
     const excludeSet = exclude && exclude.length ? new Set(exclude) : null;
     const keep = (name) => (!onlySet || onlySet.has(name)) && (!excludeSet || !excludeSet.has(name));
+    const keepCommandSkill = (pluginName, cmdName) =>
+      (keep(pluginName) || Boolean(onlySet && onlySet.has(cmdName))) && !(excludeSet && excludeSet.has(cmdName));
 
     const actions = [];
 
@@ -491,7 +394,7 @@ export const piAdapter = {
         : [];
 
     if (keep("memory-loop")) {
-      const built = buildMemoryLoopFiles(repoRoot, scope, locatorOpts);
+      const built = buildMemoryLoopFiles(repoRoot);
       actions.push({
         harness: "pi",
         scope,
@@ -508,7 +411,7 @@ export const piAdapter = {
     }
 
     if (keep("project-guardrails")) {
-      const built = buildProjectGuardrailsFiles(repoRoot, scope);
+      const built = buildProjectGuardrailsFiles(repoRoot);
       actions.push({
         harness: "pi",
         scope,
@@ -529,7 +432,7 @@ export const piAdapter = {
     }
 
     if (keep("skill-forge")) {
-      const built = buildSkillForgeFiles(repoRoot, scope, locatorOpts);
+      const built = buildSkillForgeFiles(repoRoot);
       actions.push({
         harness: "pi",
         scope,
@@ -543,6 +446,24 @@ export const piAdapter = {
         files: built.files,
         degraded: ["commands:/skill-forge -> skill:skill-forge", "commands:/skill-audit -> skill:skill-audit", ...trustNote],
       });
+    }
+
+    // 1b. S1：5 個降級命令技能直接落點共享技能根（.agents/skills/<cmd> 或 ~/.agents/skills/<cmd>），確保 Pi 直接探索可見
+    for (const [pluginName, cmdNames] of Object.entries(DEGRADED_COMMAND_SKILLS)) {
+      for (const cmdName of cmdNames) {
+        if (!keepCommandSkill(pluginName, cmdName)) continue;
+        const act = planDegradedCommandSkillAction({
+          adapter: this,
+          repoRoot,
+          cmdName,
+          scope,
+          homeDir,
+          configRoot: null,
+          projectRoot,
+          degraded: [`commands:/${cmdName} -> skill:${cmdName}`],
+        });
+        if (act) actions.push(act);
+      }
     }
 
     // 2. 2 Standalone Skills（共享 .agents/skills / ~/.agents/skills，L1 實測支援 junction）

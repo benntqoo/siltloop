@@ -8,12 +8,13 @@ import { inspectConfigRoot } from "../core/fs-ops.mjs";
 import { hashDirectory, hashFileMap, walkRelativeFiles } from "../core/hash.mjs";
 import { planSkillAction, resolveSkillTargetDir } from "../core/planner.mjs";
 import { STANDARD_SKILLS } from "./skills-adapter.mjs";
+import {
+  ALL_DEGRADED_COMMAND_SKILL_NAMES,
+  DEGRADED_COMMAND_SKILLS,
+  planDegradedCommandSkillAction,
+  replaceOrThrow,
+} from "./degraded-command-skill.mjs";
 import { SUBAGENT_NAMES, planDegradedSubagentSkillAction } from "./subagent-skill.mjs";
-
-const ZCODE_ML_LOCATOR_RE =
-  /ML=\$\(node -e "[^"]*installed_plugins\.json[^"]*"\)\/hooks\/lib\/project\.mjs/g;
-const ZCODE_SF_LOCATOR_RE =
-  /SF=\$\(node -e "[^"]*installed_plugins\.json[^"]*"\)/g;
 
 function findCliOnPath(cliName, env = process.env, platform = process.platform) {
   const rawPath = env?.PATH ?? env?.Path ?? "";
@@ -28,53 +29,6 @@ function findCliOnPath(cliName, env = process.env, platform = process.platform) 
     }
   }
   return null;
-}
-
-function jsSingleQuote(str) {
-  return `'${String(str).replace(/\\/g, "/").replace(/'/g, "\\'")}'`;
-}
-
-function mlLocatorForScope(scope, { baseRoot = null, customRoot = false } = {}) {
-  if (scope === "project") {
-    return 'ML=$(node -e "const fs=require(\'fs\'),p=require(\'path\');let d=process.cwd();for(;;){const c=p.join(d,\'.dsh\',\'plugins\',\'memory-loop\',\'hooks\',\'lib\',\'project.mjs\');if(fs.existsSync(c)){process.stdout.write(c);break}const u=p.dirname(d);if(u===d){process.stdout.write(p.resolve(\'.dsh\',\'plugins\',\'memory-loop\',\'hooks\',\'lib\',\'project.mjs\'));break}d=u}")';
-  }
-  const extra = customRoot && baseRoot ? `${jsSingleQuote(baseRoot)},` : "";
-  return `ML=$(node -e "const fs=require('fs'),os=require('os'),p=require('path');const rs=[${extra}process.env.DSH_HOME,p.join(os.homedir(),'.dsh')].filter(Boolean);const f=rs.map(r=>p.join(r,'plugins','memory-loop','hooks','lib','project.mjs')).find(c=>fs.existsSync(c));process.stdout.write(f||p.join(rs[0],'plugins','memory-loop','hooks','lib','project.mjs'))")`;
-}
-
-function sfLocatorForScope(scope, { baseRoot = null, customRoot = false } = {}) {
-  if (scope === "project") {
-    return 'SF=$(node -e "const fs=require(\'fs\'),p=require(\'path\');let d=process.cwd();for(;;){const c=p.join(d,\'.dsh\',\'plugins\',\'skill-forge\');if(fs.existsSync(c)){process.stdout.write(c);break}const u=p.dirname(d);if(u===d){process.stdout.write(p.resolve(\'.dsh\',\'plugins\',\'skill-forge\'));break}d=u}")';
-  }
-  const extra = customRoot && baseRoot ? `${jsSingleQuote(baseRoot)},` : "";
-  return `SF=$(node -e "const fs=require('fs'),os=require('os'),p=require('path');const rs=[${extra}process.env.DSH_HOME,p.join(os.homedir(),'.dsh')].filter(Boolean);const f=rs.map(r=>p.join(r,'plugins','skill-forge')).find(c=>fs.existsSync(c));process.stdout.write(f||p.join(rs[0],'plugins','skill-forge'))")`;
-}
-
-function stripFrontmatter(md) {
-  const norm = md.replace(/\r\n/g, "\n");
-  const m = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(norm);
-  if (!m) return { fm: "", body: norm };
-  return { fm: m[1], body: m[2] };
-}
-
-function renderDegradedCommandSkill({ name, description, commandMd, scope, locatorOpts = {}, extraTransform = null }) {
-  const { body } = stripFrontmatter(commandMd);
-  let adapted = body
-    .replace(ZCODE_ML_LOCATOR_RE, mlLocatorForScope(scope, locatorOpts))
-    .replace(ZCODE_SF_LOCATOR_RE, sfLocatorForScope(scope, locatorOpts))
-    .replace(/\$ARGUMENTS/g, "<使用者提供的參數或內容>");
-  if (typeof extraTransform === "function") adapted = extraTransform(adapted);
-  return [
-    "---",
-    `name: ${name}`,
-    `description: ${JSON.stringify(description)}`,
-    "---",
-    "",
-    `> 本技能由 \`siltloop\` 的 \`/${name}\` 命令適配至 DeepSeek Harness（\`scope=${scope}\`）。`,
-    "",
-    adapted.trim(),
-    "",
-  ].join("\n");
 }
 
 function copyHooksAndBridge(files, srcRoot, repoRoot) {
@@ -146,7 +100,7 @@ function renderCordisPatchYml(pluginName) {
   ].join("\n");
 }
 
-function buildMemoryLoopFiles(repoRoot, scope, locatorOpts = {}) {
+function buildMemoryLoopFiles(repoRoot) {
   const srcRoot = join(repoRoot, "plugins", "memory-loop");
   const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
   const hooks = { SessionStart: ["recall-memory"] };
@@ -162,29 +116,10 @@ function buildMemoryLoopFiles(repoRoot, scope, locatorOpts = {}) {
   files["index.mjs"] = renderCordisPluginEntry({ pluginName: "memory-loop", hooks });
   files["cordis.patch.yml"] = renderCordisPatchYml("memory-loop");
 
-  const addCmd = readFileSync(join(srcRoot, "commands", "memory-add.md"), "utf-8");
-  const loopCmd = readFileSync(join(srcRoot, "commands", "memory-loop.md"), "utf-8");
-  files["skills/memory-add/SKILL.md"] = renderDegradedCommandSkill({
-    name: "memory-add",
-    description:
-      "Write a durable project fact candidate into .agents/memory/inbox/ at task close-out (DeepSeek Harness skill adapted from /memory-add).",
-    commandMd: addCmd,
-    scope,
-    locatorOpts,
-  });
-  files["skills/memory-loop/SKILL.md"] = renderDegradedCommandSkill({
-    name: "memory-loop",
-    description:
-      "Distill .agents/memory/inbox/ candidates into MEMORY.md with --dry-run confirmation, or run status/audit/search/archive/view (DeepSeek Harness skill adapted from /memory-loop).",
-    commandMd: loopCmd,
-    scope,
-    locatorOpts,
-  });
-
   return { version: manifest.version, files, sourceDir: srcRoot };
 }
 
-function buildProjectGuardrailsFiles(repoRoot, scope) {
+function buildProjectGuardrailsFiles(repoRoot) {
   const srcRoot = join(repoRoot, "plugins", "project-guardrails");
   const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
   const hooks = {
@@ -203,25 +138,10 @@ function buildProjectGuardrailsFiles(repoRoot, scope) {
   files["index.mjs"] = renderCordisPluginEntry({ pluginName: "project-guardrails", hooks });
   files["cordis.patch.yml"] = renderCordisPatchYml("project-guardrails");
 
-  const guardCmd = readFileSync(join(srcRoot, "commands", "guardrails.md"), "utf-8");
-  files["skills/guardrails/SKILL.md"] = renderDegradedCommandSkill({
-    name: "guardrails",
-    description:
-      "Manage per-project guardrails.json (init, check, or append context/tool rules) in .agents/guardrails.json (DeepSeek Harness skill adapted from /guardrails).",
-    commandMd: guardCmd,
-    scope,
-    extraTransform: (text) =>
-      [
-        "> **DeepSeek Harness 工具名與掛載說明**：本 Cordis 插件透過 `tools/pre-execute` waterfall 攔截工具呼叫，將小寫工具名（`bash`/`read`/`write`/`edit`/`grep`/`glob`/`subagent`）正規化為標準規則名並保留 `raw_tool_name`。DSH `0.4.0-rc.2` 不讀取 `.dsh/hooks.json`，需透過 Cordis profile 掛載此插件。",
-        "",
-        text,
-      ].join("\n"),
-  });
-
   return { version: manifest.version, files, sourceDir: srcRoot };
 }
 
-function buildSkillForgeFiles(repoRoot, scope, locatorOpts = {}) {
+function buildSkillForgeFiles(repoRoot) {
   const srcRoot = join(repoRoot, "plugins", "skill-forge");
   const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
   const hooks = { SessionStart: ["session-skill-rules"] };
@@ -229,24 +149,37 @@ function buildSkillForgeFiles(repoRoot, scope, locatorOpts = {}) {
 
   copyHooksAndBridge(files, srcRoot, repoRoot);
 
-  // 對齊 D-SK1：.agents/skills/（嚴格單層 depth: 1）
-  if (files["hooks/lib/project.mjs"]) {
-    files["hooks/lib/project.mjs"] = Buffer.from(
-      files["hooks/lib/project.mjs"]
-        .toString("utf-8")
-        .replace(/join\(root,\s*"\.zcode",\s*"skills"\)/g, 'join(root, ".agents", "skills")')
-        .replace(/join\(homedir\(\),\s*"\.zcode",\s*"skills"\)/g, 'join(homedir(), ".agents", "skills")'),
-      "utf-8",
-    );
+  // 對齊 D-SK1：.agents/skills/（嚴格單層 depth: 1；S5：必填替換皆經 replaceOrThrow 驗證命中）
+  if (!files["hooks/lib/project.mjs"]) {
+    throw new Error("[siltloop] deepseek skill-forge missing hooks/lib/project.mjs");
   }
-  if (files["hooks/session-skill-rules.mjs"]) {
-    files["hooks/session-skill-rules.mjs"] = Buffer.from(
-      files["hooks/session-skill-rules.mjs"]
-        .toString("utf-8")
-        .replace(/"~\/\.zcode\/skills"/g, '"~/.agents/skills"'),
-      "utf-8",
-    );
+  let projectJs = files["hooks/lib/project.mjs"].toString("utf-8");
+  projectJs = replaceOrThrow(
+    projectJs,
+    /join\(root,\s*"\.zcode",\s*"skills"\)/g,
+    'join(root, ".agents", "skills")',
+    "deepseek:skill-forge:project.mjs:root_skills",
+  );
+  projectJs = replaceOrThrow(
+    projectJs,
+    /join\(homedir\(\),\s*"\.zcode",\s*"skills"\)/g,
+    'join(homedir(), ".agents", "skills")',
+    "deepseek:skill-forge:project.mjs:user_skills",
+  );
+  files["hooks/lib/project.mjs"] = Buffer.from(projectJs, "utf-8");
+
+  if (!files["hooks/session-skill-rules.mjs"]) {
+    throw new Error("[siltloop] deepseek skill-forge missing hooks/session-skill-rules.mjs");
   }
+  files["hooks/session-skill-rules.mjs"] = Buffer.from(
+    replaceOrThrow(
+      files["hooks/session-skill-rules.mjs"].toString("utf-8"),
+      /"~\/\.zcode\/skills"/g,
+      '"~/.agents/skills"',
+      "deepseek:skill-forge:session-skill-rules.mjs:user_skills",
+    ),
+    "utf-8",
+  );
 
   const scriptsDir = join(srcRoot, "scripts");
   if (existsSync(scriptsDir)) {
@@ -264,41 +197,6 @@ function buildSkillForgeFiles(repoRoot, scope, locatorOpts = {}) {
   files["index.mjs"] = renderCordisPluginEntry({ pluginName: "skill-forge", hooks });
   files["cordis.patch.yml"] = renderCordisPatchYml("skill-forge");
 
-  const adaptSkillForgeDoc = (text) =>
-    text
-      .replace(/~\/\.zcode\/skills\/?/g, (m) => (m.endsWith("/") ? "~/.agents/skills/" : "~/.agents/skills"))
-      .replace(/\.zcode\/skills\/?/g, (m) => (m.endsWith("/") ? ".agents/skills/" : ".agents/skills"))
-      .replace(/\.zcode\/commands\/?/g, ".agents/skills/")
-      .replace(/~\/\.zcode\/cli\/config\.json/g, "~/.dsh/（ZCode 專用預算配置項在 DeepSeek Harness 不適用）");
-
-  const forgeCmd = readFileSync(join(srcRoot, "commands", "skill-forge.md"), "utf-8");
-  const auditCmd = readFileSync(join(srcRoot, "commands", "skill-audit.md"), "utf-8");
-
-  files["skills/skill-forge/SKILL.md"] = renderDegradedCommandSkill({
-    name: "skill-forge",
-    description:
-      "Distill a reusable project skill into <projectRoot>/.agents/skills/<name>/SKILL.md (strict depth 1) after multi-step work (DeepSeek Harness skill adapted from /skill-forge).",
-    commandMd: forgeCmd,
-    scope,
-    locatorOpts,
-    extraTransform: (text) =>
-      [
-        "> **落點對齊（D-SK1 + DSH 單層約束）**：沉澱技能落於 `<gitRoot>/.agents/skills/<skill-name>/SKILL.md`（嚴格單層 `depth: 1`，二層巢狀會被 DSH 忽略；中間子目錄的 `.agents/skills/` 亦不會被掃描）。",
-        "",
-        adaptSkillForgeDoc(text),
-      ].join("\n"),
-  });
-
-  files["skills/skill-audit/SKILL.md"] = renderDegradedCommandSkill({
-    name: "skill-audit",
-    description:
-      "Audit skill library metadata budget, spec compliance, overlap, and description quality (DeepSeek Harness skill adapted from /skill-audit).",
-    commandMd: auditCmd,
-    scope,
-    locatorOpts,
-    extraTransform: adaptSkillForgeDoc,
-  });
-
   return { version: manifest.version, files, sourceDir: srcRoot };
 }
 
@@ -306,13 +204,16 @@ export const deepseekAdapter = {
   id: "deepseek",
   displayName: "DeepSeek Harness (dsh)",
   tier: "tier2",
-  knownComponents: [
-    "memory-loop",
-    "project-guardrails",
-    "skill-forge",
-    ...STANDARD_SKILLS.map((s) => s.name),
-    ...SUBAGENT_NAMES,
-  ],
+  knownComponents: Array.from(
+    new Set([
+      "memory-loop",
+      "project-guardrails",
+      "skill-forge",
+      ...ALL_DEGRADED_COMMAND_SKILL_NAMES,
+      ...STANDARD_SKILLS.map((s) => s.name),
+      ...SUBAGENT_NAMES,
+    ]),
+  ),
   capabilities: {
     plugins: true,
     hookEvents: ["SessionStart", "PreToolUse", "PostToolUse"],
@@ -467,19 +368,17 @@ export const deepseekAdapter = {
   }) {
     const detected = this.detect({ homeDir, homeExplicit, configRoot, env, projectRoot });
     const baseRoot = scope === "project" ? join(projectRoot, ".dsh") : detected.configRoot;
-    const locatorOpts = {
-      baseRoot,
-      customRoot: scope === "user" && (detected.resolvedFrom === "cli_flag" || detected.resolvedFrom === "cli_home"),
-    };
     const onlySet = only && only.length ? new Set(only) : null;
     const excludeSet = exclude && exclude.length ? new Set(exclude) : null;
     const keep = (name) => (!onlySet || onlySet.has(name)) && (!excludeSet || !excludeSet.has(name));
+    const keepCommandSkill = (pluginName, cmdName) =>
+      (keep(pluginName) || Boolean(onlySet && onlySet.has(cmdName))) && !(excludeSet && excludeSet.has(cmdName));
 
     const actions = [];
 
     // 1. 3 DeepSeek Cordis 插件（不寫無效的 .dsh/hooks.json）
     if (keep("memory-loop")) {
-      const built = buildMemoryLoopFiles(repoRoot, scope, locatorOpts);
+      const built = buildMemoryLoopFiles(repoRoot);
       actions.push({
         harness: "deepseek",
         scope,
@@ -500,7 +399,7 @@ export const deepseekAdapter = {
     }
 
     if (keep("project-guardrails")) {
-      const built = buildProjectGuardrailsFiles(repoRoot, scope);
+      const built = buildProjectGuardrailsFiles(repoRoot);
       actions.push({
         harness: "deepseek",
         scope,
@@ -520,7 +419,7 @@ export const deepseekAdapter = {
     }
 
     if (keep("skill-forge")) {
-      const built = buildSkillForgeFiles(repoRoot, scope, locatorOpts);
+      const built = buildSkillForgeFiles(repoRoot);
       actions.push({
         harness: "deepseek",
         scope,
@@ -539,6 +438,24 @@ export const deepseekAdapter = {
           "cordis plugin requires profile attachment (dsh plugin --profile <name> add <dir>; desktop profile is Electron-managed)",
         ],
       });
+    }
+
+    // 1b. S1：5 個降級命令技能直接落點共享技能根（.agents/skills/<cmd> 或 ~/.agents/skills/<cmd>），確保 DSH depth=1 掃描可見
+    for (const [pluginName, cmdNames] of Object.entries(DEGRADED_COMMAND_SKILLS)) {
+      for (const cmdName of cmdNames) {
+        if (!keepCommandSkill(pluginName, cmdName)) continue;
+        const act = planDegradedCommandSkillAction({
+          adapter: this,
+          repoRoot,
+          cmdName,
+          scope,
+          homeDir,
+          configRoot: null,
+          projectRoot,
+          degraded: [`commands:/${cmdName} -> skill:${cmdName}`],
+        });
+        if (act) actions.push(act);
+      }
     }
 
     // 2. 2 Standalone Skills（共享 .agents/skills / ~/.agents/skills，L1 實測支援 junction 且嚴格單層）

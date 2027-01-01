@@ -96,6 +96,7 @@ export function buildSiltloopPayload(eventType, event = {}, ctx = {}) {
   if (eventType === "Stop") {
     return {
       ...base,
+      stop_hook_active: Boolean(event?.stop_hook_active ?? event?.stopHookActive ?? false),
       last_assistant_message: extractLastAssistantMessage(event),
       outcome: event?.outcome ?? "completed",
     };
@@ -157,6 +158,20 @@ export function runSiltloopHook(hookName, pluginRoot, payload, { timeoutMs, env 
   }
 }
 
+function hasStopCustomMessageInCurrentTurn(event, stopCustomType) {
+  const lists = [event?.context?.contextMessages, event?.context?.llmMessages, event?.messages];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const msg = list[i];
+      if (!msg || typeof msg !== "object") continue;
+      if (msg.customType === stopCustomType) return true;
+      if (msg.role === "user") break;
+    }
+  }
+  return false;
+}
+
 /**
  * 建立 Pi 1.12.0 ExtensionFactory：將 siltloop 插件鉤子橋接至 Pi ExtensionAPI 事件。
  * `hooks`: { SessionStart?: string[], PreToolUse?: string[], PostToolUse?: string[], Stop?: string[] }
@@ -172,10 +187,35 @@ export function createPiExtension({
   const preToolHooks = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
   const postToolHooks = Array.isArray(hooks.PostToolUse) ? hooks.PostToolUse : [];
   const stopHooks = Array.isArray(hooks.Stop) ? hooks.Stop : [];
+  const MAX_TRACKED_SESSIONS = 100;
 
   return function siltloopPiExtension(pi) {
-    let pendingSessionContexts = [];
-    let sessionInitialized = false;
+    // S3 + S4：以 Map 按 sessionId（缺省退回 cwd）隔離多會話 SessionStart 與 Stop 防重入狀態
+    const sessionStates = new Map();
+
+    const resolveSessionKey = (event, ctx) => {
+      const sid = ctx?.sessionId ?? ctx?.session?.id ?? event?.sessionId;
+      if (sid !== undefined && sid !== null && String(sid).trim() !== "") {
+        return `sid:${String(sid)}`;
+      }
+      return `cwd:${String(ctx?.cwd ?? event?.cwd ?? process.cwd())}`;
+    };
+
+    const getOrCreateSessionState = (key) => {
+      let state = sessionStates.get(key);
+      if (state) {
+        sessionStates.delete(key);
+        sessionStates.set(key, state);
+        return state;
+      }
+      state = { initialized: false, pendingContexts: [], stopHookActive: false };
+      sessionStates.set(key, state);
+      while (sessionStates.size > MAX_TRACKED_SESSIONS) {
+        const oldestKey = sessionStates.keys().next().value;
+        sessionStates.delete(oldestKey);
+      }
+      return state;
+    };
 
     const collectSessionContexts = (event, ctx) => {
       const collected = [];
@@ -201,18 +241,23 @@ export function createPiExtension({
 
     if (sessionHooks.length > 0 && typeof pi.on === "function") {
       pi.on("session_start", (event, ctx) => {
-        sessionInitialized = true;
-        pendingSessionContexts = collectSessionContexts(event, ctx);
+        const key = resolveSessionKey(event, ctx);
+        const state = getOrCreateSessionState(key);
+        state.initialized = true;
+        state.pendingContexts = collectSessionContexts(event, ctx);
+        state.stopHookActive = false;
       });
 
       pi.on("before_agent_start", (event, ctx) => {
-        if (!sessionInitialized) {
-          sessionInitialized = true;
-          pendingSessionContexts = collectSessionContexts({ reason: "startup" }, ctx);
+        const key = resolveSessionKey(event, ctx);
+        const state = getOrCreateSessionState(key);
+        if (!state.initialized) {
+          state.initialized = true;
+          state.pendingContexts = collectSessionContexts({ reason: "startup" }, ctx);
         }
-        if (pendingSessionContexts.length === 0) return undefined;
-        const combined = pendingSessionContexts.join("\n\n");
-        pendingSessionContexts = [];
+        if (state.pendingContexts.length === 0) return undefined;
+        const combined = state.pendingContexts.join("\n\n");
+        state.pendingContexts = [];
         return {
           message: {
             customType: `siltloop:${pluginName}:session`,
@@ -261,18 +306,33 @@ export function createPiExtension({
     }
 
     if (stopHooks.length > 0 && typeof pi.on === "function") {
+      const stopCustomType = `siltloop:${pluginName}:stop`;
       pi.on("agent_before_settle", (event, ctx) => {
         if (event?.outcome && event.outcome !== "completed") return undefined;
-        const payload = buildSiltloopPayload("Stop", event, ctx);
+        const key = resolveSessionKey(event, ctx);
+        const state = getOrCreateSessionState(key);
+        // S4：防重入閘 — 本輪若因前次 Stop block 續行（狀態旗標、event.stop_hook_active 或同輪已注入 stop custom_message），立即放行並清除旗標
+        const isReentry = Boolean(
+          state.stopHookActive ||
+            event?.stop_hook_active === true ||
+            event?.stopHookActive === true ||
+            hasStopCustomMessageInCurrentTurn(event, stopCustomType),
+        );
+        if (isReentry) {
+          state.stopHookActive = false;
+          return undefined;
+        }
+        const payload = buildSiltloopPayload("Stop", { ...event, stop_hook_active: false }, ctx);
         for (const h of stopHooks) {
           const res = runHook(h, pluginRoot, payload);
           if (res?.decision === "block") {
             const reason = res.reason ? String(res.reason) : `[siltloop:${pluginName}] Please review before settling.`;
+            state.stopHookActive = true;
             return {
               entries: [
                 {
                   type: "custom_message",
-                  customType: `siltloop:${pluginName}:stop`,
+                  customType: stopCustomType,
                   content: reason,
                   display: true,
                 },

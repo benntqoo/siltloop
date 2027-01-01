@@ -1486,12 +1486,19 @@ test("M5 Pi + DeepSeek 專案級共同安裝（共享標準技能＋共享降級
   const sharedCross = join(fakeProj, ".agents", "skills", "cross-review");
   const sharedDoc = join(fakeProj, ".agents", "skills", "doc-protocol");
   const sharedImplSub = join(fakeProj, ".agents", "skills", "siltloop-subagent-implementer");
+  const sharedCmdSkills = ["memory-add", "memory-loop", "guardrails", "skill-forge", "skill-audit"].map((n) =>
+    join(fakeProj, ".agents", "skills", n),
+  );
   LINKS.push(sharedCross, sharedDoc);
 
   assert.equal(isLink(sharedCross), true);
   assert.equal(isLink(sharedDoc), true);
   assert.equal(isLink(sharedImplSub), false);
   assert.equal(existsSync(join(sharedImplSub, "SKILL.md")), true);
+  for (const cmdDir of sharedCmdSkills) {
+    assert.equal(isLink(cmdDir), false, `S1：降級命令技能 ${cmdDir} 應為實體 copy`);
+    assert.equal(existsSync(join(cmdDir, "SKILL.md")), true, `S1：降級命令技能 ${cmdDir}/SKILL.md 應落點 .agents/skills`);
+  }
 
   // 2. doctor 檢查：0 hardFails；Pi 輸出 requiresProjectTrust WARN 與 .pi/extensions Trust WARN；D7 全部 PASS
   const doc = runCliInCopy(
@@ -1543,7 +1550,7 @@ test("M5 Pi + DeepSeek 專案級共同安裝（共享標準技能＋共享降級
   assert.equal(dshAsk.kind, "ask");
   assert.match(dshAsk.reason, /需確認/);
 
-  // 5. 卸載 pi → 共享標準技能與降級 subagent 技能因 deepseek 仍持有引用而保留；再卸載 deepseek → 乾淨清除
+  // 5. 卸載 pi → 共享標準技能、降級命令技能與降級 subagent 技能因 deepseek 仍持有引用而保留；再卸載 deepseek → 乾淨清除
   const unPi = runCliInCopy(
     ["uninstall", "--harness", "pi", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
     fakeRepo,
@@ -1552,6 +1559,9 @@ test("M5 Pi + DeepSeek 專案級共同安裝（共享標準技能＋共享降級
   assert.equal(existsSync(join(fakeProj, ".pi", "extensions", "project-guardrails")), false);
   assert.equal(isLink(sharedCross), true, "deepseek 仍引用 cross-review，不可刪除");
   assert.equal(existsSync(join(sharedImplSub, "SKILL.md")), true, "deepseek 仍引用降級子代理技能，不可刪除");
+  for (const cmdDir of sharedCmdSkills) {
+    assert.equal(existsSync(join(cmdDir, "SKILL.md")), true, "deepseek 仍引用降級命令技能，不可刪除");
+  }
 
   const unDsh = runCliInCopy(
     ["uninstall", "--harness", "deepseek", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
@@ -1561,4 +1571,7 @@ test("M5 Pi + DeepSeek 專案級共同安裝（共享標準技能＋共享降級
   assert.equal(existsSync(join(fakeProj, ".dsh", "plugins", "project-guardrails")), false);
   assert.equal(isLink(sharedCross), false);
   assert.equal(existsSync(sharedImplSub), false);
+  for (const cmdDir of sharedCmdSkills) {
+    assert.equal(existsSync(cmdDir), false, "引用歸零後降級命令技能必須乾淨移除");
+  }
 });

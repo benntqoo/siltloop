@@ -166,19 +166,41 @@ export function createDeepSeekCordisPlugin({
     return collected;
   };
 
+  const MAX_TRACKED_SESSIONS = 100;
+
+  function resolveSessionKey(source, defaultCwd) {
+    const sid = source?.sessionId ?? source?.agent?.sessionId;
+    if (sid !== undefined && sid !== null && String(sid).trim() !== "") {
+      return `sid:${String(sid)}`;
+    }
+    return `cwd:${String(source?.cwd ?? source?.agent?.cwd ?? defaultCwd)}`;
+  }
+
   function apply(ctx, config = {}) {
     const defaultCwd = config?.cwd ?? process.cwd();
-    let pendingSessionContexts = [];
-    let sessionCollected = false;
+    // S3：以 Map 按 sessionId（缺省退回 cwd）隔離多會話 SessionStart 狀態，並限制上限防記憶體洩漏
+    const sessionStates = new Map();
+
+    const getSessionState = (key) => sessionStates.get(key);
+    const setSessionState = (key, state) => {
+      if (sessionStates.has(key)) sessionStates.delete(key);
+      sessionStates.set(key, state);
+      while (sessionStates.size > MAX_TRACKED_SESSIONS) {
+        const oldestKey = sessionStates.keys().next().value;
+        sessionStates.delete(oldestKey);
+      }
+      return state;
+    };
 
     if (sessionHooks.length > 0 && typeof ctx?.on === "function") {
       ctx.on("session.start", (ev) => {
-        sessionCollected = true;
-        pendingSessionContexts = collectSessionContexts(ev?.cwd ?? defaultCwd, {
+        const key = resolveSessionKey(ev, defaultCwd);
+        const collected = collectSessionContexts(ev?.cwd ?? defaultCwd, {
           sessionId: ev?.sessionId,
           source: ev?.source ?? "startup",
         });
-        return pendingSessionContexts;
+        setSessionState(key, { collected: true, pendingContexts: collected });
+        return collected;
       });
     }
 
@@ -219,16 +241,22 @@ export function createDeepSeekCordisPlugin({
 
     if ((postToolHooks.length > 0 || sessionHooks.length > 0) && typeof ctx?.on === "function") {
       ctx.on("tools/post-execute", async (exec, result, next) => {
-        const proceed = () => (typeof next === "function" ? next() : { kind: "accept" });
+        const extraContexts = [];
+        // S2：僅將 siltloop 鉤子邏輯包在 try/catch；next() 置於外層，確保無論成功或下游拋錯皆最多呼叫一次
         try {
-          const extraContexts = [];
-          if (sessionHooks.length > 0 && !sessionCollected) {
-            sessionCollected = true;
-            pendingSessionContexts = collectSessionContexts(exec?.cwd ?? defaultCwd);
-          }
-          if (pendingSessionContexts.length > 0) {
-            extraContexts.push(...pendingSessionContexts);
-            pendingSessionContexts = [];
+          if (sessionHooks.length > 0) {
+            const key = resolveSessionKey(exec, defaultCwd);
+            let state = getSessionState(key);
+            if (!state?.collected) {
+              const collected = collectSessionContexts(exec?.cwd ?? defaultCwd, {
+                sessionId: exec?.sessionId ?? exec?.agent?.sessionId,
+              });
+              state = setSessionState(key, { collected: true, pendingContexts: collected });
+            }
+            if (state.pendingContexts.length > 0) {
+              extraContexts.push(...state.pendingContexts);
+              state.pendingContexts = [];
+            }
           }
 
           if (postToolHooks.length > 0) {
@@ -249,22 +277,22 @@ export function createDeepSeekCordisPlugin({
               }
             }
           }
-
-          const baseDecision = await proceed();
-          if (extraContexts.length === 0) return baseDecision;
-          const merged = [...(baseDecision?.additionalContexts ?? []), ...extraContexts];
-          return {
-            ...(baseDecision && typeof baseDecision === "object" ? baseDecision : { kind: "accept" }),
-            additionalContexts: merged,
-          };
         } catch (err) {
           recordFailure(pluginRoot, {
             hook: pluginName,
             reason: "post_execute_exception",
             detail: err instanceof Error ? err.message : String(err),
           });
-          return proceed();
         }
+
+        const baseDecision = typeof next === "function" ? await next() : { kind: "accept" };
+        if (extraContexts.length === 0) return baseDecision;
+        const baseObj = baseDecision && typeof baseDecision === "object" ? baseDecision : { kind: "accept" };
+        const existingContexts = Array.isArray(baseObj.additionalContexts) ? baseObj.additionalContexts : [];
+        return {
+          ...baseObj,
+          additionalContexts: [...existingContexts, ...extraContexts],
+        };
       });
     }
   }
