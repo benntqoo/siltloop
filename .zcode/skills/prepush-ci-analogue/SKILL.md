@@ -4,7 +4,7 @@ description: 触发：CI 模拟、push 前验证、审查要重跑 CI、复审�
 when_to_use: 审查或实现需要「双平台 CI 全绿」的退出门槛证据而 workflow run 还不存在（提交未 push）时；或复审修复提交、要验证「修好了且没引入新问题」时；或要审含文件锁、热更新、宿主运行检测的改动，需要真实句柄而不是假 ops 的证据时；或要审把插件、钩子、子代理渲染到 Antigravity 的改动，需要一方文件与已安装 shim 直调的证据时。
 metadata:
   author: agent
-  version: 1.7.0
+  version: 1.8.0
 ---
 
 # push 前的 CI 本地模拟
@@ -36,17 +36,17 @@ run 块别手抄：按步骤名从 `ci.yml` 抽出来存成脚本再跑（抽取
 
 ## 3. 基线（2027-01-01，仅作比对用，改了测试就重测）
 
-最新基线是 M2 修复提交 `b952fc3`（2027-01-01 14:10–14:11 +0800；LF 克隆 105 档）。远端 `main` 在 2027-01-01 下午核对时仍停在 `e6eb99d`（M1 修复、其审查报告与 M1 之后的 skill 修订），该提交的 Actions 结果是 success；未推的是 M2 功能、其审查报告、修复与其后的审查提交，笔数以 `git log origin/main..HEAD` 为准，别记在文档里 —— 先查 `/actions/runs?per_page=10` 的 `head_sha` 与 `conclusion`，别再假设「从未实跑」；只有未推的提交才需要本地模拟。
+最新基线是 M3 提交 `399d643`（2027-01-01 15:23–15:26 +0800；LF 克隆 107 档）。远端 `main` 在 2027-01-01 傍晚核对时停在 `4a254b4`（M2 功能、两份 M2 审查报告、修复与其后的 skill 修订都已在远端），该提交的 Actions 结果是 success；未推的笔数以 `git log origin/main..HEAD` 为准，别记在文档里 —— 先查 `/actions/runs?per_page=10` 的 `head_sha` 与 `conclusion`，别再假设「从未实跑」；只有未推的提交才需要本地模拟。
 
 | 步骤 | Windows Node 24.15.0 | Windows Node 22.24.0 | WSL Ubuntu Node 22.24.0 |
 |---|---|---|---|
-| 语法（61 档） | exit 0 | exit 0 | exit 0 |
-| `node --test tests/*.test.mjs` | 165 / 165 / skipped 0，28.6 s | 165 / 165 / 0，29.8 s | 165 / 164 / **1**（PowerShell），2.1 s |
+| 语法（62 档） | exit 0 | exit 0 | exit 0 |
+| `node --test tests/*.test.mjs` | 170 / 170 / skipped 0，49.6 s（当时两个子 agent 在背景跑） | 170 / 170 / 0，33.4 s | 170 / 169 / **1**（PowerShell），2.2 s |
 | `entrypoints.test.sh`（只在 Linux 跑） | 不跑 | 不跑 | PASS=79 FAIL=0 |
-| `check-md-links`（默认集） | 28 条可达（30 档） | 同左 | 同左 |
-| tarball 对账 | 67 档 / 193,733 bytes | 同左 | 67 档 / 193,736 bytes |
+| `check-md-links`（默认集） | 28 条可达（31 档） | 同左 | 同左 |
+| tarball 对账 | 68 档 / 199,590 bytes | 同左 | 68 档 / 199,594 bytes |
 
-历史数字（依次是 M0 `16bcf11` → `cb40f1d` → M0 终审 `875dbee` → M1 `5666ab0` → M1 修复 `7b992d5` → M2 `34dcf96` → M2 修复 `b952fc3`）：测试 135 → 138 → 151 → 161 → 163 → 165 → 165；连结 9 → 18 → 19 → 28 → 28 → 28 → 28；WSL 跳过 8 → 1 → 1 → 1 → 1 → 1 → 1；Windows 测试耗时 7.4 s → 20.7 s → 30.8 s → 28.6 s（写入前探测宿主后，e2e 每次都真的呼叫 `tasklist`，单次约 400 ms；M2 的 e2e 又多了五家同装与几次 shim 实跑；M2 修复只加断言、没加案例，连结的档案数 29 → 30 是多了审查报告）。重写前的旧哈希（`d083722`、`dd81a12` 等）不在 `main` 上，只存在于本机 reflog，别再引用。
+历史数字（依次是 M0 `16bcf11` → `cb40f1d` → M0 终审 `875dbee` → M1 `5666ab0` → M1 修复 `7b992d5` → M2 `34dcf96` → M2 修复 `b952fc3` → M3 `399d643`）：测试 135 → 138 → 151 → 161 → 163 → 165 → 165 → 170；连结 9 → 18 → 19 → 28 → 28 → 28 → 28 → 28；WSL 跳过 8 → 1 → 1 → 1 → 1 → 1 → 1 → 1；Windows 测试耗时 7.4 s → 20.7 s → 30.8 s → 28.6 s → 33.4 s（M3 的 e2e 多了一次 antigravity＋zcode 同装、三次 doctor、两次 update；写入前探测宿主后，e2e 每次都真的呼叫 `tasklist`，单次约 400 ms；M2 的 e2e 又多了五家同装与几次 shim 实跑；M2 修复只加断言、没加案例，连结的档案数 29 → 30 是多了审查报告）。重写前的旧哈希（`d083722`、`dd81a12` 等）不在 `main` 上，只存在于本机 reflog，别再引用。
 
 ## 4. 看跳过，不只看绿
 
@@ -114,6 +114,10 @@ M0 时 `tests/entrypoints.test.mjs` 的 7 条跨侧 Python 用例只认**家目�
 - **审共用档的改动做前后差分。** 守卫来源档是 ZCode 钩子与 shim 共用的：对父提交与修复提交各跑同一组 ZCode 形态载荷（deny、ask、大小写、camelCase、空工具名、非字串工具名），逐字比 stdout。
 - **夹具自己喂的输入守不住契约。** M2 时 E2E 手喂 `lastAssistantMessage`、把规则写成 `run_command`，两边都是绿的（`b952fc3` 起已改成 `transcriptPath` 与文件格式的规则）。每条新测试配变异（M2 审查 8 个变异里 5 个全绿：doctor 的多 harness 筛选、子代理契约检查、copy 默认却 junction 的 WARN、codex 的 precedence、D-SK1 注记；复审时这五个都转红了）；断言还可能被别处满足 —— `\.agents\/skills\/` 连前言 description 都算。
 - **共享层用真实 CLI 验发现。** `OPENCODE_CONFIG_DIR=<隔离目录> opencode debug skill --pure`（cwd 为沙箱专案）与 `CODEX_HOME=<隔离目录> codex debug prompt-input`（看 `<skills_instructions>`）；隔离目录要先建，否则两个都直接报错。这两个 debug 子命令不改设置，但会照常写自己的日志。
+- **审「只读核查」类的交付，先跑还没安装的状态。** `doctor` 的 D5 只对锁档里有条目的 harness 调用，没有锁档时 D1 就 return —— M3 的预算核查与市场对账在实机上（锁档里没有 zcode 条目）一条都没输出，exit 0 看起来像通过。沙箱里把预算写成字符串：无锁档 exit 0，装进一个技能后 exit 1。
+- **估算类检查要把「能确定」与「上限」各量一次再采信。** M3 的预算核查把 `collectSkills` 的 `appDir` 写死成空串，应用自带的技能全漏（实机 8,002 对 18,610 字符）；同一台机器换成默认预算，结论会从 PASS 翻成 WARN。
+- **对账只比版本串时，自己拿缓存与仓库源做一次逐字节差分**（实机三个外挂版本全等、33 档里 26 档不同），再判断「一致」这句话站不站得住。
+- **里程碑的退出闸门写在迁移计划 §5，任务单可能整段没列。** M3 的任务单只写「测试全绿 commit 不 push」，实作者报告因此零实机证据；首审也要把闸门逐句拿去实机量（含「含 junction 真实路径」「与旧仓 9 面体检零冲突」这类措辞），量之前先读清楚每个词指的是什么（「B 面」是旧体检的安装缓存逐字节比对）。
 
 ## 7. tarball 安装态
 
@@ -171,6 +175,16 @@ npm install -g --prefix "$TMP/npm-global" --no-audit --no-fund "$TMP/pack/siltlo
 - **`git grep` 的输出含中文时主控台是乱码**（代码页）：看行号就好，内容用 Read 读档。
 - **报告里写正则型样时，`]` 与 `(` 之间别贴着**：`[\\/]` 紧接 `(?:skills|commands)` 会被 `check-md-links` 当成 Markdown 连结，连结检查 exit 1（CI 的第四步）。拆成「`[\\/]` 加 `(?:…)`」或用全角括号。
 - **守卫探针的对照组要从「独立来源」取明文并映射到词的序号**：工作室目录名、家目录名的三种写法、两个仓的 git 作者栏、来源仓 LICENSE 的词，各自算 SHA-256 对 `TERMS` 的 digest，只印「来源 → 词序号」。M2 修复复审那轮 12 个候选映到 6 / 8 个词，映不到的两个（私仓项目名、类名）在仓外也验不了，报告里要写明。
+- **Windows 测试耗时会被背景子 agent 拉长。** 同一套件在两个子 agent 平行审查时跑了 49.6 s，收工后另一格 33.4 s；要量耗时先等子 agent 收工，别把并发当成回归。
+- **探针脚本别把输出攒到最后才印。** 脚本中途在自己的 setup 上抛错，前面的结果一起没了（少建一个目录就全丢）。每行 `appendFileSync` 落地。
+- **验环境变量那一格不能带 `--home`。** 探测优先序是 `--config-root` > 显式 `--home` > 环境变量，带了 `--home` 环境变量就被压掉，看起来像「没生效」。不带 `--home` 会读真实家目录 —— 只跑只读指令，`--root` 与 `--lock` 指向沙箱。
+- **拿来源仓的工作树做逐字节比对会把 CRLF 当成内容差异**（`project-guardrails` 12/12），换成 LF 浅克隆后 0/12：比对前 `git clone --depth 1 -c core.autocrlf=false`。差异还要拆成「只差换行」与「内容不同」两栏再报。
+- **旧仓体检入口（9 面）只跑其中几面的办法**：全量会跑回归测试（G 面）；浅克隆到仓外，把主流程块里的调用清单换成要跑的几面再执行，输出里的家目录路径当场改写。A／B／F 三面与 `zcode` doctor 的检查重叠。
+- **查宿主认不认某个配置键或环境变量**：`grep -a` 应用安装目录的 `resources`（限 `*.js`、`*.cjs`、`*.mjs`），只印名称与文件数；应用目录从 `(Get-Process ZCode).Path` 取。2027-01-01 查到：`storage.dir` 与 `ZCODE_STORAGE_DIR` 是真的，`ZCODE_CONFIG_DIR` 零命中，用户级子代理目录是 `storageRoot/agents`、项目级是 `<专案>/.zcode/agents`。
+- **持住已安装的单档再 `update`。** PowerShell `[System.IO.File]::Open(档, Open, Read, Read)` 持住期间，单档 `renameSync` 覆盖报 EPERM，包装讯息正确，但 `atomicWriteFile` 的 `.tmp.<pid>.<ts>` 留在目标目录。持住方用异步 `spawn`，等 stdout 的 `held` 再动，做完 kill 掉。
+- **变异 runner 里预期会绿的变异会多跑一次全量**（约 35 s 一个），排时间时算进去；只跑三份相关档时案例数是 29，不是全量的 170。
+- **`node -e` 里括号多的表达式容易写坏**（多一个右括号整段不跑）：比对逻辑落成脚本档再跑。
+- **实机只读探针的前后指纹**：`cli/plugins` 全树的「路径、大小、mtime」排序后算 sha256，跑前跑后各一次（实机 2,991 档），这是「不篡改快取」最直接的证据。
 
 ## 9. 收尾
 
