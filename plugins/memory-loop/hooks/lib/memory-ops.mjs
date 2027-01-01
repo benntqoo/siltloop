@@ -17,7 +17,7 @@ import {
   lookupMemoryUtility,
   markUtilityArchived,
   memoryEntryKey,
-  resetUtilityDownvotes,
+  migrateUtilityKey,
 } from "./utility.mjs";
 import {
   RETIREMENT_ZERO_HIT_DAYS,
@@ -1269,59 +1269,86 @@ export function applyDeltaPlan(ctx, plan, {
 
   const inboxRes = removeInboxIds(ctx, [...mergedInboxIds]);
 
-  // Utility Ledger 副作用：ARCHIVE / SUPERSEDE 标记旧条目 archived；EDIT 可选重置 downvotes
+  // Utility Ledger 副作用：ARCHIVE / SUPERSEDE 标记旧条目 archived；EDIT 迁移键（含可选重置 downvotes）
   for (const dItem of diff) {
     if ((dItem.op === "ARCHIVE" || dItem.op === "SUPERSEDE") && Array.isArray(dItem.removed)) {
       markUtilityArchived(ctx, memoryEntryKey(dItem.removed.join("\n")), { now });
-    } else if (dItem.op === "EDIT" && dItem.resetDownvotes === true && Array.isArray(dItem.removed)) {
-      resetUtilityDownvotes(ctx, memoryEntryKey(dItem.removed.join("\n")), { reason: dItem.reason, now });
+    } else if (dItem.op === "EDIT" && Array.isArray(dItem.removed) && Array.isArray(dItem.added)) {
+      migrateUtilityKey(
+        ctx,
+        memoryEntryKey(dItem.removed.join("\n")),
+        memoryEntryKey(dItem.added.join("\n")),
+        { resetDownvotes: dItem.resetDownvotes === true, reason: dItem.reason, now },
+      );
     }
   }
 
   // 轻量指标日志（.metrics.jsonl，fail-open，不入热层）
+  // 统一口径：SNR、验证入库率与丢弃数一律以「收件箱候选条目数」为单位（仅计入 ADD/EDIT/SUPERSEDE 实际并入的 inbox 候选；
+  // 纯维护性 EDIT/ARCHIVE 且未指定 inboxTotal/droppedCount 时不写入误导性的 distill SNR 事件）
   const mergedOps = diff.filter((dItem) => dItem.op === "ADD" || dItem.op === "EDIT" || dItem.op === "SUPERSEDE").length;
+  const mergedInboxIdSet = new Set();
+  for (const dItem of diff) {
+    if (dItem.op !== "ADD" && dItem.op !== "EDIT" && dItem.op !== "SUPERSEDE") continue;
+    for (const id of dItem.inboxIds ?? []) {
+      if (inboxMap.has(id)) mergedInboxIdSet.add(id);
+    }
+  }
+  const mergedCount = mergedInboxIdSet.size;
   const planObj = !Array.isArray(plan) && plan && typeof plan === "object" ? plan : {};
   const explicitInboxTotal = Number.isFinite(planObj.inboxTotal) ? Math.max(0, planObj.inboxTotal) : null;
   const explicitDropped = Number.isFinite(planObj.droppedCount) ? Math.max(0, planObj.droppedCount) : null;
-  const inboxTotal =
-    explicitInboxTotal !== null
-      ? explicitInboxTotal
-      : explicitDropped !== null
-        ? mergedOps + explicitDropped
-        : inbox.length > 0
-          ? inbox.length
-          : mergedOps;
-  const droppedCount =
-    explicitDropped !== null ? explicitDropped : Math.max(0, inboxTotal - mergedOps);
 
-  const verifiedIds = new Set(
-    verifications.filter((v) => v.status === VERIFY_STATUS.VERIFIED && v.id).map((v) => v.id),
-  );
-  const unverifiedIds = new Set(
-    verifications.filter((v) => v.status === VERIFY_STATUS.UNVERIFIED && v.id).map((v) => v.id),
-  );
-  let preferenceCount = 0;
-  let rawInboxChars = 0;
-  for (const id of mergedInboxIds) {
-    const rec = inboxMap.get(id);
-    if (!rec) continue;
-    if (rec.type === "preference") preferenceCount += 1;
-    rawInboxChars += String(rec.fact ?? "").length + String(rec.evidence ?? "").length;
+  if (mergedCount > 0 || explicitInboxTotal !== null || explicitDropped !== null) {
+    const rawInboxTotal =
+      explicitInboxTotal !== null
+        ? explicitInboxTotal
+        : explicitDropped !== null
+          ? mergedCount + explicitDropped
+          : inbox.length;
+    const inboxTotal = Math.max(rawInboxTotal, mergedCount);
+    const droppedCount =
+      explicitDropped !== null ? explicitDropped : Math.max(0, inboxTotal - mergedCount);
+
+    const verifiedIds = new Set(
+      verifications
+        .filter((v) => v.status === VERIFY_STATUS.VERIFIED && v.id && mergedInboxIdSet.has(v.id))
+        .map((v) => v.id),
+    );
+    const unverifiedIds = new Set(
+      verifications
+        .filter((v) => v.status === VERIFY_STATUS.UNVERIFIED && v.id && mergedInboxIdSet.has(v.id))
+        .map((v) => v.id),
+    );
+    let preferenceCount = 0;
+    let verifiedNonPrefCount = 0;
+    let rawInboxChars = 0;
+    for (const id of mergedInboxIdSet) {
+      const rec = inboxMap.get(id);
+      if (!rec) continue;
+      if (rec.type === "preference") {
+        preferenceCount += 1;
+      } else if (verifiedIds.has(id)) {
+        verifiedNonPrefCount += 1;
+      }
+      rawInboxChars += String(rec.fact ?? "").length + String(rec.evidence ?? "").length;
+    }
+    const activeEntriesAfter = parseMemoryEntries(nextContent, { allowNoHeading: true })?.entryCount ?? 0;
+    appendMetricsEvent(ctx, {
+      ts: new Date(now).toISOString(),
+      event: "distill",
+      inboxTotal,
+      mergedCount,
+      mergedOps,
+      droppedCount,
+      verifiedCount: verifiedNonPrefCount,
+      unverifiedCount: unverifiedIds.size,
+      preferenceCount,
+      memoryChars: writeRes.chars,
+      activeEntries: activeEntriesAfter,
+      rawInboxChars,
+    });
   }
-  const activeEntriesAfter = parseMemoryEntries(nextContent, { allowNoHeading: true })?.entryCount ?? 0;
-  appendMetricsEvent(ctx, {
-    ts: new Date(now).toISOString(),
-    event: "distill",
-    inboxTotal,
-    mergedCount: mergedOps,
-    droppedCount,
-    verifiedCount: verifiedIds.size,
-    unverifiedCount: unverifiedIds.size,
-    preferenceCount,
-    memoryChars: writeRes.chars,
-    activeEntries: activeEntriesAfter,
-    rawInboxChars,
-  });
 
   return {
     applied: true,

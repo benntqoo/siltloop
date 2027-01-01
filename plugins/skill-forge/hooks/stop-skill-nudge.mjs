@@ -18,6 +18,7 @@ import { dirname, join } from "path";
 import { readStdinAsync, field, emitPass, emitBlockStop, emitFailOpen } from "./lib/io.mjs";
 import { resolveSkillTarget } from "./lib/project.mjs";
 import {
+  detectAndRecordRepeatPitfall,
   detectUserCorrectionSignal,
   getSessionSignals,
   resolveStateDir,
@@ -82,16 +83,6 @@ try {
   const message = field(payload, "last_assistant_message", "lastAssistantMessage") || "";
   const sessionId = field(payload, "session_id", "sessionId") || "unknown";
 
-  // 闸 4 之一：已经在沉淀了就不再推。命令也是一种沉淀落点 —— /skill-forge 会把只由人触发的流程写成命令
-  // （.zcode/commands/<名>.md 或 .agents/commands/<名>.md），回复里报的是命令路径时同样算「已经沉淀」，
-  // 否则会被再推一轮、逼出一个多余的 skill（2026-11-30 补）。
-  if (/SKILL\.md|\.zcode[\\/](?:skills|commands)|skills[\\/][a-z0-9-]+[\\/]|commands[\\/][a-z0-9-]+\.md/i.test(message)) {
-    emitPass();
-  }
-  if (/\/memory-add\b|已记入记忆候选|已記(?:入|錄)記憶候選|"added"\s*:\s*true/i.test(message)) {
-    emitPass();
-  }
-
   // ---- 落点：写进当前项目，不是全局库 ----
   // 插件是全局安装的，任何工作区都会跑这个钩子，所以路径必须按本次会话的 cwd 现算。
   // 保护：工作区就是 home 时，「项目级 skills」与用户级目录重合 —— 推了
@@ -102,20 +93,32 @@ try {
     emitPass();
   }
 
-  // 读取本会话外部信号暂存（PostToolUse 捕获得到）
+  // 读取本会话外部信号暂存（PostToolUse 捕获得到）并汇总 Stop 阶段信号
   const stateDir = resolveStateDir();
   const buffered = getSessionSignals(sessionId, stateDir);
-  if (buffered.skillWritten || buffered.memoryAdded) {
-    emitPass();
-  }
-
-  // 汇总外部信号：缓冲信号 + Stop 阶段用户纠正识别 + git status 审查报告兜底扫描
   const collectedSignals = [...buffered.signals];
   const userCorrectionSig = detectUserCorrectionSignal(payload);
   if (userCorrectionSig) collectedSignals.push(userCorrectionSig);
   if (!collectedSignals.some((s) => s.kind === "review_finding")) {
     const gitReviewSig = scanGitStatusReviewSignal(target.root);
     if (gitReviewSig) collectedSignals.push(gitReviewSig);
+  }
+
+  // 重复踩坑指标写入（v2 §6.1）：即使本轮已执行 /memory-add，只要 review_finding / test_red_to_green
+  // 命中既有 MEMORY.md / SKILL.md 坑，即向 .metrics.jsonl 记一笔 repeat_pitfall（同 session 去重，fail-open）
+  detectAndRecordRepeatPitfall(target.root, collectedSignals, { sessionId, skillsDir: target.skillsDir });
+
+  // 闸 4：已经在沉淀了就不再推。命令也是一种沉淀落点 —— /skill-forge 会把只由人触发的流程写成命令
+  // （.zcode/commands/<名>.md 或 .agents/commands/<名>.md），回复里报的是命令路径时同样算「已经沉淀」，
+  // 否则会被再推一轮、逼出一个多余的 skill（2026-11-30 补）。
+  if (/SKILL\.md|\.zcode[\\/](?:skills|commands)|skills[\\/][a-z0-9-]+[\\/]|commands[\\/][a-z0-9-]+\.md/i.test(message)) {
+    emitPass();
+  }
+  if (/\/memory-add\b|已记入记忆候选|已記(?:入|錄)記憶候選|"added"\s*:\s*true/i.test(message)) {
+    emitPass();
+  }
+  if (buffered.skillWritten || buffered.memoryAdded) {
+    emitPass();
   }
 
   const topSignal = selectTopSignal(collectedSignals);

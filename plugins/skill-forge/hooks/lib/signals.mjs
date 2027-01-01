@@ -5,9 +5,9 @@
 // 全模組採 fail-open：任何 I/O 或解析異常皆靜默退化，不阻塞工具執行或會話收尾。
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 export const MAX_BUFFER_SESSIONS = 50;
 export const MAX_SIGNALS_PER_SESSION = 20;
@@ -536,4 +536,162 @@ export function selectTopSignal(signals) {
     }
   }
   return best;
+}
+
+function resolveMemoryDirForSignals(targetRoot) {
+  for (const rel of [".agents/guardrails.json", ".zcode/guardrails.json"]) {
+    const file = join(targetRoot, rel);
+    if (!existsSync(file)) continue;
+    try {
+      const cfg = JSON.parse(readFileSync(file, "utf-8"));
+      const dir = typeof cfg?.memory?.dir === "string" ? cfg.memory.dir.trim().replace(/\\/g, "/") : "";
+      if (dir && !dir.startsWith("/") && !/^[a-zA-Z]:/.test(dir) && !dir.split("/").includes("..")) {
+        return join(targetRoot, dir);
+      }
+    } catch {
+      // fail-open
+    }
+  }
+  return join(targetRoot, ".agents", "memory");
+}
+
+function textMatchesFileRef(lowerText, relFile) {
+  const norm = String(relFile ?? "").trim().replace(/\\/g, "/").toLowerCase();
+  if (!norm) return false;
+  if (lowerText.includes(norm)) return true;
+  const base = basename(norm);
+  if (base.length >= 5 && lowerText.includes(`\`${base}\``)) return true;
+  return false;
+}
+
+function collectKnownPitfallDocs(targetRoot, memoryDir, skillsDir = "") {
+  const docs = [];
+  const memFile = join(memoryDir, "MEMORY.md");
+  if (existsSync(memFile)) {
+    try {
+      const lines = readFileSync(memFile, "utf-8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!/^\s*[-*]\s+/.test(line)) continue;
+        docs.push({ ref: `MEMORY.md:${i + 1}`, lower: line.toLowerCase() });
+      }
+    } catch {
+      // fail-open
+    }
+  }
+  const skillDirs = new Set([join(targetRoot, ".agents", "skills")]);
+  if (skillsDir) skillDirs.add(resolve(skillsDir));
+  for (const baseDir of skillDirs) {
+    if (!existsSync(baseDir)) continue;
+    const relBase = relative(resolve(targetRoot), baseDir).replace(/\\/g, "/");
+    if (!relBase || relBase.startsWith("..") || isAbsolute(relBase)) continue;
+    try {
+      for (const ent of readdirSync(baseDir, { withFileTypes: true })) {
+        if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+        const skillFile = join(baseDir, ent.name, "SKILL.md");
+        if (!existsSync(skillFile)) continue;
+        try {
+          docs.push({
+            ref: `${relBase}/${ent.name}/SKILL.md`,
+            lower: readFileSync(skillFile, "utf-8").toLowerCase(),
+          });
+        } catch {
+          // fail-open
+        }
+      }
+    } catch {
+      // fail-open
+    }
+  }
+  return docs;
+}
+
+function hasRecordedRepeatPitfall(metricsFile, sessionId, signalKind) {
+  if (!sessionId || sessionId === "unknown" || !existsSync(metricsFile)) return false;
+  try {
+    const lines = readFileSync(metricsFile, "utf-8").split(/\r?\n/);
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t || !t.includes("repeat_pitfall")) continue;
+      try {
+        const ev = JSON.parse(t);
+        if (ev?.event === "repeat_pitfall" && ev.sessionId === sessionId && ev.signal === signalKind) {
+          return true;
+        }
+      } catch {
+        // 壞行跳過
+      }
+    }
+  } catch {
+    // fail-open
+  }
+  return false;
+}
+
+/**
+ * Stop 結算輔助（v2 §6.1）：比對本輪 `review_finding` / `test_red_to_green` 訊號涉及的檔案
+ * 是否命中既有 `MEMORY.md` 或專案 `SKILL.md` 已記錄條目；若命中則向 `<memoryDir>/.metrics.jsonl`
+ * 追加 `repeat_pitfall` 事件（同 session + signal 去重，fail-open，絕不改寫 MEMORY.md / SKILL.md）。
+ */
+export function detectAndRecordRepeatPitfall(targetRoot, signals, { sessionId = "", skillsDir = "", now = Date.now() } = {}) {
+  if (!targetRoot || !Array.isArray(signals) || signals.length === 0) {
+    return { recorded: false, events: [] };
+  }
+  const pitfallSignals = signals.filter(
+    (s) =>
+      s &&
+      (s.kind === "review_finding" || s.kind === "test_red_to_green") &&
+      Array.isArray(s.files) &&
+      s.files.length > 0,
+  );
+  if (pitfallSignals.length === 0) {
+    return { recorded: false, events: [] };
+  }
+
+  const memoryDir = resolveMemoryDirForSignals(targetRoot);
+  const docs = collectKnownPitfallDocs(targetRoot, memoryDir, skillsDir);
+  if (docs.length === 0) {
+    return { recorded: false, events: [] };
+  }
+
+  const metricsFile = join(memoryDir, ".metrics.jsonl");
+  const sid = String(sessionId ?? "").trim();
+  const seenKinds = new Set();
+  const written = [];
+
+  for (const sig of pitfallSignals) {
+    if (seenKinds.has(sig.kind)) continue;
+    const matchedFiles = new Set();
+    const matchedRefs = new Set();
+    for (const file of sig.files) {
+      for (const doc of docs) {
+        if (textMatchesFileRef(doc.lower, file)) {
+          matchedFiles.add(file);
+          matchedRefs.add(doc.ref);
+        }
+      }
+    }
+    if (matchedRefs.size === 0) continue;
+    seenKinds.add(sig.kind);
+    if (hasRecordedRepeatPitfall(metricsFile, sid, sig.kind)) continue;
+
+    const record = {
+      ts: new Date(now).toISOString(),
+      event: "repeat_pitfall",
+      count: 1,
+      signal: sig.kind,
+      ...(sid && sid !== "unknown" ? { sessionId: sid } : {}),
+      matchedFiles: [...matchedFiles].slice(0, 5),
+      matchedRefs: [...matchedRefs].slice(0, 5),
+    };
+    try {
+      mkdirSync(dirname(metricsFile), { recursive: true });
+      appendFileSync(metricsFile, `${JSON.stringify(record)}\n`, "utf-8");
+      written.push(record);
+    } catch {
+      // fail-open
+    }
+  }
+
+  return { recorded: written.length > 0, events: written };
 }

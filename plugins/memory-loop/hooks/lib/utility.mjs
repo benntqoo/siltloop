@@ -21,6 +21,9 @@ export const UTILITY_KINDS = ["memory", "skill"];
 
 const SHORT_ID_TAG_RE = /\[#([0-9a-f]{6,16})\]/i;
 const HEX_ID_RE = /^\[?#?([0-9a-f]{6,16})\]?$/i;
+const SHORT_MEM_KEY_RE = /^mem:[0-9a-f]{6,15}$/;
+const FULL_MEM_KEY_RE = /^mem:[0-9a-f]{16}$/;
+const ANY_HEX_MEM_KEY_RE = /^mem:[0-9a-f]{6,16}$/;
 
 function emptyLedger() {
   return { version: UTILITY_VERSION, updatedAt: null, entries: {}, sessions: {} };
@@ -124,21 +127,53 @@ export function saveUtilityLedger(ctx, ledger, { now = Date.now() } = {}) {
 }
 
 /**
- * 查詢某條記憶在帳本中的紀錄：
- * - 先精確比對 `memoryEntryKey(rawEntry)`
- * - 若為短 ID（如 `mem:a1b2c3d4`）且精確鍵不存在，容許前綴匹配完整 16 位指紋鍵（唯一命中時）
+ * 雙向解析帳本鍵（精確 → 短前綴匹配完整鍵 → 完整鍵匹配短前綴鍵）。
+ * 回傳：
+ *   - `{ key }`：唯一命中
+ *   - `{ key: null, ambiguous }`：命中多筆（調用方應報錯或放棄，避免寫入孤兒鍵）
+ *   - `{ key: null }`：無命中
+ */
+export function resolveLedgerKey(entries, normKey) {
+  if (!entries || typeof entries !== "object" || !normKey) return { key: null };
+  if (Object.prototype.hasOwnProperty.call(entries, normKey)) {
+    return { key: normKey };
+  }
+  const allKeys = Object.keys(entries);
+  if (SHORT_MEM_KEY_RE.test(normKey)) {
+    const matches = allKeys.filter((k) => ANY_HEX_MEM_KEY_RE.test(k) && k.startsWith(normKey));
+    if (matches.length === 1) return { key: matches[0] };
+    if (matches.length > 1) return { key: null, ambiguous: matches };
+  } else if (FULL_MEM_KEY_RE.test(normKey)) {
+    const matches = allKeys.filter((k) => SHORT_MEM_KEY_RE.test(k) && normKey.startsWith(k));
+    if (matches.length === 1) return { key: matches[0] };
+    if (matches.length > 1) return { key: null, ambiguous: matches };
+  }
+  return { key: null };
+}
+
+/**
+ * 取得條目最近一次實際 HIT 時間（毫秒）；無 HIT 紀錄時回傳 NaN。
+ * - 若條目顯式帶有 `lastHitAt` 欄位（包含 null），一律以 `lastHitAt` 為準，不受 UPVOTE/DOWNVOTE 覆蓋
+ * - 僅針對舊版未帶 `lastHitAt` 欄位的歷史紀錄，於 `hits > 0` 時向後相容回退至 `lastUsedAt`
+ */
+export function resolveLastHitMs(entry) {
+  if (!entry || typeof entry !== "object") return NaN;
+  if (Object.prototype.hasOwnProperty.call(entry, "lastHitAt")) {
+    return entry.lastHitAt ? Date.parse(entry.lastHitAt) : NaN;
+  }
+  const hits = Number.isFinite(entry.hits) ? entry.hits : 0;
+  return hits > 0 && entry.lastUsedAt ? Date.parse(entry.lastUsedAt) : NaN;
+}
+
+/**
+ * 查詢某條記憶在帳本中的紀錄（支援精確比對與雙向短前綴唯一匹配）。
  */
 export function lookupMemoryUtility(ledger, rawEntry) {
   if (!ledger || !ledger.entries || typeof ledger.entries !== "object") return null;
   const key = memoryEntryKey(rawEntry);
-  if (Object.prototype.hasOwnProperty.call(ledger.entries, key)) {
-    return { key, entry: ledger.entries[key] };
-  }
-  if (key.startsWith("mem:") && key.length >= 10 && key.length < 20) {
-    const matches = Object.keys(ledger.entries).filter((k) => k.startsWith(key));
-    if (matches.length === 1) {
-      return { key: matches[0], entry: ledger.entries[matches[0]] };
-    }
+  const resolved = resolveLedgerKey(ledger.entries, key);
+  if (resolved.key) {
+    return { key: resolved.key, entry: ledger.entries[resolved.key] };
   }
   return null;
 }
@@ -194,6 +229,13 @@ export function recordUtilityEvent(ctx, {
   if (!normKey) return { error: "缺少條目鍵或 ID" };
 
   const ledger = loadUtilityLedger(ctx);
+  const resolved = resolveLedgerKey(ledger.entries, normKey);
+  if (resolved.ambiguous) {
+    return {
+      error: `短前綴「${normKey}」同時匹配多個帳本鍵（${resolved.ambiguous.join(", ")}），請提供更長 ID`,
+    };
+  }
+  const effectiveKey = resolved.key ?? normKey;
   const sid = String(sessionId ?? "").trim();
 
   // 檢查同會話去重
@@ -203,25 +245,30 @@ export function recordUtilityEvent(ctx, {
       : { hits: [], feedback: {} };
     const hitsArr = Array.isArray(sess.hits) ? sess.hits : [];
     const fbMap = sess.feedback && typeof sess.feedback === "object" ? sess.feedback : {};
-    if (ev === "HIT" && hitsArr.includes(normKey)) {
-      const existing = ledger.entries[normKey] ?? null;
-      return { recorded: false, deduplicated: true, key: normKey, event: ev, entry: existing };
+    if (ev === "HIT" && hitsArr.includes(effectiveKey)) {
+      const existing = ledger.entries[effectiveKey] ?? null;
+      return { recorded: false, deduplicated: true, key: effectiveKey, event: ev, entry: existing };
     }
-    if ((ev === "UPVOTE" || ev === "DOWNVOTE") && Object.prototype.hasOwnProperty.call(fbMap, normKey)) {
-      const existing = ledger.entries[normKey] ?? null;
-      return { recorded: false, deduplicated: true, key: normKey, event: ev, entry: existing };
+    if ((ev === "UPVOTE" || ev === "DOWNVOTE") && Object.prototype.hasOwnProperty.call(fbMap, effectiveKey)) {
+      const existing = ledger.entries[effectiveKey] ?? null;
+      return { recorded: false, deduplicated: true, key: effectiveKey, event: ev, entry: existing };
     }
     // 刷新會話 LRU 序
     delete ledger.sessions[sid];
     if (ev === "HIT") {
-      ledger.sessions[sid] = { hits: [...hitsArr, normKey], feedback: fbMap };
+      ledger.sessions[sid] = { hits: [...hitsArr, effectiveKey], feedback: fbMap };
     } else {
-      ledger.sessions[sid] = { hits: hitsArr, feedback: { ...fbMap, [normKey]: ev.toLowerCase() } };
+      ledger.sessions[sid] = { hits: hitsArr, feedback: { ...fbMap, [effectiveKey]: ev.toLowerCase() } };
     }
   }
 
   const ts = new Date(now).toISOString();
-  const prev = ledger.entries[normKey];
+  const prev = ledger.entries[effectiveKey];
+  const prevLastHitAt = prev && typeof prev === "object"
+    ? (Object.prototype.hasOwnProperty.call(prev, "lastHitAt")
+        ? prev.lastHitAt
+        : (Number.isFinite(prev.hits) && prev.hits > 0 ? prev.lastUsedAt ?? null : null))
+    : null;
   const entry = prev && typeof prev === "object"
     ? {
         kind: prev.kind || inferredKind,
@@ -229,6 +276,7 @@ export function recordUtilityEvent(ctx, {
         hits: Number.isFinite(prev.hits) ? prev.hits : 0,
         upvotes: Number.isFinite(prev.upvotes) ? prev.upvotes : 0,
         downvotes: Number.isFinite(prev.downvotes) ? prev.downvotes : 0,
+        lastHitAt: prevLastHitAt,
         lastUsedAt: prev.lastUsedAt ?? ts,
         lastOutcome: prev.lastOutcome ?? null,
         ...(prev.archived ? { archived: true } : {}),
@@ -240,6 +288,7 @@ export function recordUtilityEvent(ctx, {
         hits: 0,
         upvotes: 0,
         downvotes: 0,
+        lastHitAt: null,
         lastUsedAt: ts,
         lastOutcome: null,
       };
@@ -249,6 +298,7 @@ export function recordUtilityEvent(ctx, {
   }
   if (ev === "HIT") {
     entry.hits += 1;
+    entry.lastHitAt = ts;
     entry.lastUsedAt = ts;
   } else if (ev === "UPVOTE") {
     entry.upvotes += 1;
@@ -262,7 +312,7 @@ export function recordUtilityEvent(ctx, {
     if (String(reason ?? "").trim()) entry.lastReason = String(reason).trim();
   }
 
-  ledger.entries[normKey] = entry;
+  ledger.entries[effectiveKey] = entry;
   try {
     saveUtilityLedger(ctx, ledger, { now });
   } catch (e) {
@@ -273,7 +323,7 @@ export function recordUtilityEvent(ctx, {
   return {
     recorded: true,
     deduplicated: false,
-    key: normKey,
+    key: effectiveKey,
     event: ev,
     entry,
     ...score,
@@ -286,13 +336,8 @@ export function markUtilityArchived(ctx, key, { now = Date.now() } = {}) {
   if (!normKey) return { updated: false };
   try {
     const ledger = loadUtilityLedger(ctx);
-    let targetKey = null;
-    if (Object.prototype.hasOwnProperty.call(ledger.entries, normKey)) {
-      targetKey = normKey;
-    } else if (normKey.startsWith("mem:") && normKey.length >= 10 && normKey.length < 20) {
-      const matches = Object.keys(ledger.entries).filter((k) => k.startsWith(normKey));
-      if (matches.length === 1) targetKey = matches[0];
-    }
+    const resolved = resolveLedgerKey(ledger.entries, normKey);
+    const targetKey = resolved.key;
     if (!targetKey) return { updated: false };
     ledger.entries[targetKey] = {
       ...ledger.entries[targetKey],
@@ -312,13 +357,8 @@ export function resetUtilityDownvotes(ctx, key, { reason = "", now = Date.now() 
   if (!normKey) return { updated: false };
   try {
     const ledger = loadUtilityLedger(ctx);
-    let targetKey = null;
-    if (Object.prototype.hasOwnProperty.call(ledger.entries, normKey)) {
-      targetKey = normKey;
-    } else if (normKey.startsWith("mem:") && normKey.length >= 10 && normKey.length < 20) {
-      const matches = Object.keys(ledger.entries).filter((k) => k.startsWith(normKey));
-      if (matches.length === 1) targetKey = matches[0];
-    }
+    const resolved = resolveLedgerKey(ledger.entries, normKey);
+    const targetKey = resolved.key;
     if (!targetKey) return { updated: false };
     const prev = ledger.entries[targetKey];
     ledger.entries[targetKey] = {
@@ -331,5 +371,103 @@ export function resetUtilityDownvotes(ctx, key, { reason = "", now = Date.now() 
     return { updated: true, key: targetKey };
   } catch {
     return { updated: false };
+  }
+}
+
+function newerIso(a, b) {
+  const ma = a ? Date.parse(a) : NaN;
+  const mb = b ? Date.parse(b) : NaN;
+  if (Number.isFinite(ma) && Number.isFinite(mb)) return ma >= mb ? a : b;
+  return Number.isFinite(ma) ? a : (Number.isFinite(mb) ? b : null);
+}
+
+/**
+ * EDIT 副作用：當修訂後的條目鍵（特別是無 `[#id]` 的前 80 字雜湊鍵）改變時，
+ * 將既有 Utility Ledger 歷史計數與 session 去重紀錄遷移至新鍵，避免歷史效用歸零與遺留孤兒鍵；
+ * 若 `resetDownvotes: true` 則一併重置 downvotes 並留存修訂紀錄（§5.1）。
+ */
+export function migrateUtilityKey(ctx, oldKey, newKey, { resetDownvotes = false, reason = "", now = Date.now() } = {}) {
+  const oldNorm = normalizeUtilityKey(oldKey, "memory");
+  const newNorm = normalizeUtilityKey(newKey, "memory");
+  if (!oldNorm || !newNorm) return { migrated: false, updated: false };
+  try {
+    const ledger = loadUtilityLedger(ctx);
+    const resolved = resolveLedgerKey(ledger.entries, oldNorm);
+    const sourceKey = resolved.key;
+    if (!sourceKey) return { migrated: false, updated: false };
+
+    const ts = new Date(now).toISOString();
+    const prev = ledger.entries[sourceKey];
+    const nextEntry = {
+      ...prev,
+      ...(resetDownvotes
+        ? {
+            downvotes: 0,
+            lastResetAt: ts,
+            ...(String(reason ?? "").trim() ? { lastResetReason: String(reason).trim() } : {}),
+          }
+        : {}),
+    };
+
+    if (sourceKey === newNorm) {
+      if (!resetDownvotes) return { migrated: false, updated: false, key: sourceKey };
+      ledger.entries[sourceKey] = nextEntry;
+      saveUtilityLedger(ctx, ledger, { now });
+      return { migrated: false, updated: true, key: sourceKey };
+    }
+
+    const existingTarget = ledger.entries[newNorm];
+    if (existingTarget && typeof existingTarget === "object") {
+      const mergedLastHitAt = newerIso(
+        Object.prototype.hasOwnProperty.call(existingTarget, "lastHitAt") ? existingTarget.lastHitAt : null,
+        Object.prototype.hasOwnProperty.call(nextEntry, "lastHitAt") ? nextEntry.lastHitAt : null,
+      );
+      ledger.entries[newNorm] = {
+        ...existingTarget,
+        hits: (Number.isFinite(existingTarget.hits) ? existingTarget.hits : 0) + (Number.isFinite(nextEntry.hits) ? nextEntry.hits : 0),
+        upvotes: (Number.isFinite(existingTarget.upvotes) ? existingTarget.upvotes : 0) + (Number.isFinite(nextEntry.upvotes) ? nextEntry.upvotes : 0),
+        downvotes: resetDownvotes
+          ? 0
+          : (Number.isFinite(existingTarget.downvotes) ? existingTarget.downvotes : 0) + (Number.isFinite(nextEntry.downvotes) ? nextEntry.downvotes : 0),
+        lastHitAt: mergedLastHitAt,
+        lastUsedAt: newerIso(existingTarget.lastUsedAt, nextEntry.lastUsedAt) ?? ts,
+        migratedFrom: sourceKey,
+        migratedAt: ts,
+        ...(resetDownvotes
+          ? {
+              lastResetAt: ts,
+              ...(String(reason ?? "").trim() ? { lastResetReason: String(reason).trim() } : {}),
+            }
+          : {}),
+      };
+    } else {
+      ledger.entries[newNorm] = {
+        ...nextEntry,
+        migratedFrom: sourceKey,
+        migratedAt: ts,
+      };
+    }
+    delete ledger.entries[sourceKey];
+
+    // 同步遷移 sessions 去重紀錄中的鍵名
+    if (ledger.sessions && typeof ledger.sessions === "object") {
+      for (const sess of Object.values(ledger.sessions)) {
+        if (!sess || typeof sess !== "object") continue;
+        if (Array.isArray(sess.hits) && sess.hits.includes(sourceKey)) {
+          sess.hits = [...new Set(sess.hits.map((k) => (k === sourceKey ? newNorm : k)))];
+        }
+        if (sess.feedback && typeof sess.feedback === "object" && Object.prototype.hasOwnProperty.call(sess.feedback, sourceKey)) {
+          if (!Object.prototype.hasOwnProperty.call(sess.feedback, newNorm)) {
+            sess.feedback[newNorm] = sess.feedback[sourceKey];
+          }
+          delete sess.feedback[sourceKey];
+        }
+      }
+    }
+
+    saveUtilityLedger(ctx, ledger, { now });
+    return { migrated: true, updated: true, fromKey: sourceKey, toKey: newNorm };
+  } catch {
+    return { migrated: false, updated: false };
   }
 }

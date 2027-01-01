@@ -42,8 +42,13 @@ import {
   computeSkillMetrics,
   main as skillBudgetCli,
 } from "../plugins/skill-forge/scripts/skill-budget.mjs";
+import {
+  detectAndRecordRepeatPitfall,
+  recordPostToolUse,
+} from "../plugins/skill-forge/hooks/lib/signals.mjs";
 
 const RECALL_HOOK = pluginFile(import.meta.url, "../plugins/memory-loop/hooks/recall-memory.mjs");
+const STOP_HOOK = pluginFile(import.meta.url, "../plugins/skill-forge/hooks/stop-skill-nudge.mjs");
 const PROJECT_CLI = pluginFile(import.meta.url, "../plugins/memory-loop/hooks/lib/project.mjs");
 const SKILL_BUDGET_CLI = pluginFile(import.meta.url, "../plugins/skill-forge/scripts/skill-budget.mjs");
 
@@ -317,12 +322,11 @@ test("SNR 與五大價值指標精度：applyDeltaPlan 寫 .metrics.jsonl + audi
       assert.equal(dry.ok, true);
       assert.equal(existsSync(metricsLogPath(ctx)), false);
 
-      // 正式套用：併入 2 條（ADD f1 + ADD f2）、EDIT #20202020 並 resetDownvotes、ARCHIVE #10101010
-      // 共 inboxTotal=5（明確傳入 3 併入 / 5 總候選 → SNR = 0.60 OK）
+      // 正式套用：併入 2 條收件箱候選（ADD f1 + ADD f2）、人工維護 EDIT #20202020 並 resetDownvotes、ARCHIVE #10101010
+      // 收件箱共 3 條候選（2 併入 / 3 總候選 → SNR = 0.6667 OK；驗證入庫率 1/1 = 1.0 OK）
       const applied = applyDeltaPlan(
         ctx,
         {
-          inboxTotal: 5,
           operations: [
             { op: "ADD", section: "規則", entry: `- src/app.mjs 必須匯出 ok 常數（2027-01-02）[#${f1.id.slice(0, 8)}]`, inboxIds: [f1.id] },
             { op: "ADD", section: "規則", entry: `- 輸出報告採繁體中文簡潔條列（2027-01-02）[#${f2.id.slice(0, 8)}]`, inboxIds: [f2.id] },
@@ -339,12 +343,14 @@ test("SNR 與五大價值指標精度：applyDeltaPlan 寫 .metrics.jsonl + audi
       assert.equal(ledger.entries["mem:10101010"]?.archived, true);
       assert.equal(ledger.entries["mem:20202020"]?.downvotes, 0);
 
-      // 檢查 .metrics.jsonl 寫入
+      // 檢查 .metrics.jsonl 寫入（統一採收件箱候選口徑）
       const events = readMetricsEvents(ctx);
       assert.equal(events.length, 1);
       assert.equal(events[0].event, "distill");
-      assert.equal(events[0].mergedCount, 3);
-      assert.equal(events[0].inboxTotal, 5);
+      assert.equal(events[0].mergedCount, 2);
+      assert.equal(events[0].mergedOps, 3);
+      assert.equal(events[0].inboxTotal, 3);
+      assert.equal(events[0].droppedCount, 1);
       assert.equal(events[0].verifiedCount, 1);
       assert.equal(events[0].preferenceCount, 1);
 
@@ -353,11 +359,11 @@ test("SNR 與五大價值指標精度：applyDeltaPlan 寫 .metrics.jsonl + audi
       recordUtilityEvent(ctx, { key: "mem:20202020", event: "HIT", now });
 
       const audit1 = auditMemory(ctx, { includeMetrics: true, now });
-      assert.equal(audit1.metrics.snr.value, 0.6);
+      assert.equal(audit1.metrics.snr.value, 0.6667);
       assert.equal(audit1.metrics.snr.status, "OK");
-      assert.equal(audit1.metrics.verifiedAdmissionRate.eligibleMergedCount, 2); // 3 merged - 1 preference = 2
-      assert.equal(audit1.metrics.verifiedAdmissionRate.value, 0.5);
-      assert.equal(audit1.metrics.verifiedAdmissionRate.status, "WARN");
+      assert.equal(audit1.metrics.verifiedAdmissionRate.eligibleMergedCount, 1); // 2 merged inbox - 1 preference = 1
+      assert.equal(audit1.metrics.verifiedAdmissionRate.value, 1);
+      assert.equal(audit1.metrics.verifiedAdmissionRate.status, "OK");
       assert.equal(audit1.metrics.repeatPitfall30d.count, 0);
       assert.equal(audit1.metrics.repeatPitfall30d.status, "OK");
       assert.equal(audit1.metrics.hitRate30d.hitEntries, 2);
@@ -367,7 +373,7 @@ test("SNR 與五大價值指標精度：applyDeltaPlan 寫 .metrics.jsonl + audi
       assert.ok(audit1.metrics.contextCompression.avgCharsPerEntry > 0);
       assert.ok(audit1.metrics.contextCompression.compressionRatio > 0);
 
-      // 再追加一筆低信噪比蒸餾事件（1 併入 / 5 候選 → 累計 4/10 = 0.40 RED）與重複踩坑事件
+      // 再追加一筆低信噪比蒸餾事件（1 併入 / 5 候選 → 累計 3/8 = 0.375 RED）與重複踩坑事件
       appendMetricsEvent(ctx, {
         ts: new Date(now).toISOString(),
         event: "distill",
@@ -392,7 +398,7 @@ test("SNR 與五大價值指標精度：applyDeltaPlan 寫 .metrics.jsonl + audi
       });
 
       const audit2 = auditMemory(ctx, { includeMetrics: true, now });
-      assert.equal(audit2.metrics.snr.value, 0.4);
+      assert.equal(audit2.metrics.snr.value, 0.375);
       assert.equal(audit2.metrics.snr.status, "RED");
       assert.equal(audit2.metrics.repeatPitfall30d.count, 1);
       assert.equal(audit2.metrics.repeatPitfall30d.status, "RED");
@@ -530,4 +536,327 @@ test("skill-budget.mjs --metrics [--json]：整合預算、--lint 合規率、30
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 3 Gemini 審查回歸測試（S1–S5）
+// ---------------------------------------------------------------------------
+
+test("S1（lastHitAt 分離）：UPVOTE/DOWNVOTE 不得覆蓋 lastHitAt，避免灌水 30 天命中率或掩蓋 90 天零命中", () => {
+  const now = Date.parse("2027-01-02T00:00:00Z");
+  const daysAgo120 = now - 120 * 86400000;
+  const mem = [
+    "<!-- memory-loop -->",
+    "# 專案記憶",
+    "## 規則",
+    "- 120 天前命中但今日被 downvote 的條目（2026-08-01）[#1111aaaa]",
+    "- 從未命中但今日被 downvote 的舊條目（2026-08-01）[#2222bbbb]",
+  ].join("\n");
+
+  const skillText = [
+    "---",
+    "name: old-hit-skill",
+    "description: Use when checking old hit separation.",
+    "---",
+    "",
+    "## 驗證",
+    "`npm test`",
+  ].join("\n");
+
+  const home = mkdtempSync(join(tmpdir(), "sf-v2-p3-s1-home-"));
+  try {
+    withRepo(
+      {
+        ".agents/memory/MEMORY.md": mem,
+        ".agents/skills/old-hit-skill/SKILL.md": skillText,
+      },
+      (root, ctx) => {
+        // 條目 1：120 天前 HIT，今日 DOWNVOTE
+        const h1 = recordUtilityEvent(ctx, { key: "mem:1111aaaa", event: "HIT", now: daysAgo120 });
+        assert.equal(h1.entry.lastHitAt, new Date(daysAgo120).toISOString());
+        const d1 = recordUtilityEvent(ctx, { key: "mem:1111aaaa", event: "DOWNVOTE", now });
+        assert.equal(d1.entry.lastHitAt, new Date(daysAgo120).toISOString(), "DOWNVOTE 不應覆寫 lastHitAt");
+        assert.equal(d1.entry.lastUsedAt, new Date(now).toISOString());
+
+        // 條目 2：從未 HIT，今日 DOWNVOTE
+        const d2 = recordUtilityEvent(ctx, { key: "mem:2222bbbb", event: "DOWNVOTE", now });
+        assert.equal(d2.entry.lastHitAt, null, "未曾 HIT 的條目 lastHitAt 應維持 null");
+
+        const audit = auditMemory(ctx, { includeMetrics: true, now });
+        assert.equal(audit.metrics.hitRate30d.hitEntries, 0, "120 天前 HIT 後今日 DOWNVOTE 不應計入 30 天命中");
+        const byKey = new Map(audit.retirementCandidates.map((c) => [c.key, c]));
+        assert.ok(byKey.get("mem:1111aaaa")?.reasons.some((r) => r.code === "zero_hit_90d"), "120 天前 HIT 仍應觸發 zero_hit_90d");
+        assert.ok(byKey.get("mem:2222bbbb")?.reasons.some((r) => r.code === "zero_hit_90d"), "未 HIT 舊條目仍應觸發 zero_hit_90d");
+
+        // 技能側同規則：120 天前 HIT，今日 DOWNVOTE
+        recordUtilityEvent(ctx, { key: skillEntryKey("old-hit-skill"), kind: "skill", event: "HIT", now: daysAgo120 });
+        recordUtilityEvent(ctx, { key: skillEntryKey("old-hit-skill"), kind: "skill", event: "DOWNVOTE", now });
+        const collected = collectSkills({ home, root, appDir: "" });
+        const sMetrics = computeSkillMetrics(collected, { root, now });
+        assert.equal(sMetrics.hitRate30d.hitSkills, 0, "技能 120 天前 HIT 後今日 DOWNVOTE 不應計入 30 天命中");
+        assert.equal(sMetrics.zeroHit90dSkills.length, 1);
+        assert.equal(sMetrics.zeroHit90dSkills[0].name, "old-hit-skill");
+      },
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("S2（短前綴解析）：recordUtilityEvent 與 lookupMemoryUtility 雙向對齊短前綴並拒絕歧義前綴", () => {
+  const now = Date.parse("2027-01-02T00:00:00Z");
+  const untaggedEntry = "- pitfall 無短 ID 標籤的記憶條目，靠前 80 字雜湊生成 16 位指紋";
+  const fullKey = memoryEntryKey(untaggedEntry);
+  const shortPrefix = fullKey.slice(4, 12); // 8-char hex prefix
+
+  withRepo({}, (_root, ctx) => {
+    // 方向 A：先以完整 16 位鍵記 HIT，再用 8 位短前綴記 DOWNVOTE → 必須落在同一鍵且同會話去重生效
+    const rHit = recordUtilityEvent(ctx, { key: fullKey, event: "HIT", sessionId: "s-prefix", now });
+    assert.equal(rHit.key, fullKey);
+    const rDupHit = recordUtilityEvent(ctx, { key: shortPrefix, event: "HIT", sessionId: "s-prefix", now });
+    assert.equal(rDupHit.deduplicated, true, "同會話以短前綴重複 HIT 應被去重");
+
+    const rDown = recordUtilityEvent(ctx, { key: shortPrefix, event: "DOWNVOTE", sessionId: "s-prefix", now });
+    assert.equal(rDown.recorded, true);
+    assert.equal(rDown.key, fullKey, "短前綴回饋應解析至既有完整鍵而非另建孤兒鍵");
+    const ledgerA = loadUtilityLedger(ctx);
+    assert.deepEqual(Object.keys(ledgerA.entries), [fullKey]);
+    assert.equal(ledgerA.entries[fullKey].hits, 1);
+    assert.equal(ledgerA.entries[fullKey].downvotes, 1);
+  });
+
+  withRepo({}, (_root, ctx) => {
+    // 方向 B：先以短前綴記 DOWNVOTE，之後 lookupMemoryUtility 與完整鍵 HIT 皆應雙向對齊同一紀錄
+    recordUtilityEvent(ctx, { key: shortPrefix, event: "DOWNVOTE", now });
+    const ledgerB1 = loadUtilityLedger(ctx);
+    const found = lookupMemoryUtility(ledgerB1, untaggedEntry);
+    assert.ok(found, "完整 16 位雜湊應反向匹配帳本內唯一短前綴鍵");
+    assert.equal(found.entry.downvotes, 1);
+
+    const rHit2 = recordUtilityEvent(ctx, { key: fullKey, event: "HIT", now });
+    assert.equal(rHit2.recorded, true);
+    assert.equal(rHit2.key, `mem:${shortPrefix}`);
+    assert.equal(rHit2.entry.downvotes, 1);
+    assert.equal(rHit2.entry.hits, 1);
+  });
+
+  withRepo({}, (_root, ctx) => {
+    // 歧義前綴：兩個鍵共用前 8 位 → 報錯拒絕，不得另建第三個孤兒鍵
+    recordUtilityEvent(ctx, { key: "mem:abcdef1200000001", event: "HIT", now });
+    recordUtilityEvent(ctx, { key: "mem:abcdef1200000002", event: "HIT", now });
+    const ambig = recordUtilityEvent(ctx, { key: "abcdef12", event: "DOWNVOTE", now });
+    assert.ok(ambig.error, "歧義短前綴應回傳錯誤");
+    assert.match(ambig.error, /多個帳本鍵/);
+    assert.equal(Object.keys(loadUtilityLedger(ctx).entries).length, 2);
+  });
+});
+
+test("S3（SNR 口徑統一）：純維護 Delta 不污染 SNR、多收件箱合併與人工 EDIT 不扭曲候選口徑", () => {
+  const now = Date.parse("2027-01-02T00:00:00Z");
+  const baseMem = [
+    "<!-- memory-loop -->",
+    "# 專案記憶",
+    "## 規則",
+    "- 既有關鍵規則一（2026-12-01）[#30303030]",
+    "- 既有過時規則二（2026-12-01）[#40404040]",
+  ].join("\n");
+
+  withRepo(
+    {
+      "src/core.mjs": "export const ok = true;\n",
+      ".agents/memory/MEMORY.md": baseMem,
+    },
+    (_root, ctx) => {
+      // 放 2 條待蒸餾收件箱候選
+      const c1 = addFact(ctx, {
+        type: "fact",
+        fact: "src/core.mjs 匯出 ok",
+        verify: { kind: "file_exists", ref: "src/core.mjs" },
+      });
+      const c2 = addFact(ctx, {
+        type: "pitfall",
+        fact: "src/core.mjs 不可同步阻塞 I/O",
+        verify: { kind: "file_exists", ref: "src/core.mjs" },
+      });
+
+      // 1. 純維護性 EDIT + ARCHIVE（未涉及任何 inboxIds）不應寫入污染性 distill 事件
+      const maint = applyDeltaPlan(
+        ctx,
+        {
+          operations: [
+            { op: "EDIT", targetRef: "#30303030", newEntry: "- 既有關鍵規則一（微調措辭，2027-01-02）[#30303030]", reason: "微調措辭" },
+            { op: "ARCHIVE", targetRef: "#40404040", reason: "已淘汰" },
+          ],
+        },
+        { now },
+      );
+      assert.equal(maint.applied, true);
+      assert.equal(readMetricsEvents(ctx).length, 0, "純維護 Delta 不應產生誤導性的 distill SNR 事件");
+
+      // 2. 單條 ADD 合併 2 條收件箱候選（inboxIds: [c1.id, c2.id]）→ mergedCount=2, inboxTotal=2 → SNR=1.0（非 0.5）
+      const merged = applyDeltaPlan(
+        ctx,
+        {
+          operations: [
+            {
+              op: "ADD",
+              section: "規則",
+              entry: "- `src/core.mjs` 匯出 ok 且不可同步阻塞 I/O（2027-01-02）",
+              inboxIds: [c1.id, c2.id],
+            },
+          ],
+        },
+        { now },
+      );
+      assert.equal(merged.applied, true);
+      const evs = readMetricsEvents(ctx);
+      assert.equal(evs.length, 1);
+      assert.equal(evs[0].mergedCount, 2);
+      assert.equal(evs[0].mergedOps, 1);
+      assert.equal(evs[0].inboxTotal, 2);
+      assert.equal(evs[0].verifiedCount, 2);
+
+      const m = computeMemoryMetrics(ctx, { activeEntries: [], now });
+      assert.equal(m.snr.value, 1);
+      assert.equal(m.verifiedAdmissionRate.value, 1);
+    },
+  );
+});
+
+test("S4（repeat_pitfall 寫入來源）：Stop 結算命中既有 MEMORY.md 坑時自動寫入 .metrics.jsonl 並同 session 去重", () => {
+  const now = Date.parse("2027-01-02T00:00:00Z");
+  const mem = [
+    "<!-- memory-loop -->",
+    "# 專案記憶",
+    "## 坑",
+    "- pitfall 修改 `src/core/planner.mjs` 時須保留原子寫入語意（2026-12-20）[#77778888]",
+  ].join("\n");
+
+  withRepo(
+    {
+      ".agents/memory/MEMORY.md": mem,
+      "src/core/planner.mjs": "export const v = 1;\n",
+    },
+    (root, ctx) => {
+      const stateDir = mkdtempSync(join(tmpdir(), "sf-v2-p3-s4-state-"));
+      try {
+        // 透過 PostToolUse 製造針對 src/core/planner.mjs 的 test_red_to_green 訊號
+        const sessionId = "sess-repeat-1";
+        recordPostToolUse(
+          { session_id: sessionId, cwd: root, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 1 } },
+          { targetRoot: root, stateDir },
+        );
+        recordPostToolUse(
+          { session_id: sessionId, cwd: root, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 1 } },
+          { targetRoot: root, stateDir },
+        );
+        recordPostToolUse(
+          { session_id: sessionId, cwd: root, tool_name: "Edit", tool_input: { file_path: join(root, "src/core/planner.mjs") } },
+          { targetRoot: root, stateDir },
+        );
+        const green = recordPostToolUse(
+          { session_id: sessionId, cwd: root, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 0 } },
+          { targetRoot: root, stateDir },
+        );
+        assert.equal(green.signalsAdded.length, 1);
+        assert.equal(green.signalsAdded[0].kind, "test_red_to_green");
+
+        // 執行 Stop 鉤子：應自動寫入 repeat_pitfall 至 .metrics.jsonl
+        const stopPayload = JSON.stringify({
+          hook_event_name: "Stop",
+          session_id: sessionId,
+          cwd: root,
+          last_assistant_message: "已修復 src/core/planner.mjs 測試通過。",
+        });
+        const env = { ...process.env, HOME: stateDir, USERPROFILE: stateDir, ZCODE_PLUGIN_DATA: stateDir };
+        const run1 = spawnSync(process.execPath, [STOP_HOOK], { input: stopPayload, encoding: "utf-8", env });
+        assert.equal(run1.status, 0);
+
+        const evs1 = readMetricsEvents(ctx).filter((e) => e.event === "repeat_pitfall");
+        assert.equal(evs1.length, 1, "Stop 結算應寫入一筆 repeat_pitfall 事件");
+        assert.equal(evs1[0].signal, "test_red_to_green");
+        assert.ok(evs1[0].matchedFiles.includes("src/core/planner.mjs"));
+
+        const audit = auditMemory(ctx, { includeMetrics: true, now: Date.now() });
+        assert.equal(audit.metrics.repeatPitfall30d.count, 1);
+        assert.equal(audit.metrics.repeatPitfall30d.status, "RED");
+
+        // 同 session 重複觸發 → 去重不重複累計
+        const dup = detectAndRecordRepeatPitfall(root, green.signalsAdded, { sessionId, now });
+        assert.equal(dup.recorded, false);
+        assert.equal(readMetricsEvents(ctx).filter((e) => e.event === "repeat_pitfall").length, 1);
+
+        // 無關檔案不觸發 repeat_pitfall
+        const unrelated = detectAndRecordRepeatPitfall(
+          root,
+          [{ kind: "review_finding", files: ["src/other/unrelated.mjs"] }],
+          { sessionId: "sess-repeat-2", now },
+        );
+        assert.equal(unrelated.recorded, false);
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+test("S5（EDIT 鍵遷移）：無 [#id] 條目經 EDIT 改動前 80 字時遷移 Utility Ledger 歷史計數並清除舊孤兒鍵", () => {
+  const now = Date.parse("2027-01-02T00:00:00Z");
+  const oldEntry = "- pitfall 修改 planner 模組前必須確認 UTF-8 編碼";
+  const newEntry = "- pitfall 修改 planner 模組前必須確認 UTF-8 編碼與原子 rename 落盤";
+  const oldKey = memoryEntryKey(oldEntry);
+  const newKey = memoryEntryKey(newEntry);
+  assert.notEqual(oldKey, newKey, "前 80 字異動應產生不同指紋鍵");
+
+  const oldEntryReset = "- pitfall 舊誤導條目需要修訂並清空負分";
+  const newEntryReset = "- pitfall 已更正後的正確條目做法與驗證方式";
+  const oldResetKey = memoryEntryKey(oldEntryReset);
+  const newResetKey = memoryEntryKey(newEntryReset);
+
+  const mem = [
+    "<!-- memory-loop -->",
+    "# 專案記憶",
+    "## 規則",
+    oldEntry,
+    oldEntryReset,
+  ].join("\n");
+
+  withRepo({ ".agents/memory/MEMORY.md": mem }, (_root, ctx) => {
+    // 預先為兩條無 [#id] 條目建立 Utility Ledger 歷史
+    recordUtilityEvent(ctx, { key: oldKey, event: "HIT", sessionId: "s-edit-1", now });
+    recordUtilityEvent(ctx, { key: oldKey, event: "UPVOTE", sessionId: "s-edit-1", now });
+    recordUtilityEvent(ctx, { key: oldKey, event: "UPVOTE", sessionId: "s-edit-2", now });
+
+    recordUtilityEvent(ctx, { key: oldResetKey, event: "HIT", sessionId: "s-edit-1", now });
+    recordUtilityEvent(ctx, { key: oldResetKey, event: "DOWNVOTE", sessionId: "s-edit-1", now });
+    recordUtilityEvent(ctx, { key: oldResetKey, event: "DOWNVOTE", sessionId: "s-edit-2", now });
+
+    const applied = applyDeltaPlan(
+      ctx,
+      {
+        operations: [
+          { op: "EDIT", targetRef: "確認 UTF-8 編碼", newEntry, reason: "補充原子落盤細節" },
+          { op: "EDIT", targetRef: "舊誤導條目", newEntry: newEntryReset, reason: "修正誤導說法", resetDownvotes: true },
+        ],
+      },
+      { now },
+    );
+    assert.equal(applied.applied, true);
+
+    const ledger = loadUtilityLedger(ctx);
+    // 條目 1：歷史完整遷移至 newKey，oldKey 清除不留孤兒
+    assert.equal(ledger.entries[oldKey], undefined, "舊鍵應已遷移並移除");
+    assert.equal(ledger.entries[newKey]?.hits, 1);
+    assert.equal(ledger.entries[newKey]?.upvotes, 2);
+    assert.equal(ledger.entries[newKey]?.migratedFrom, oldKey);
+    const looked = lookupMemoryUtility(ledger, newEntry);
+    assert.equal(looked?.key, newKey);
+    assert.equal(looked?.entry.upvotes, 2);
+
+    // 條目 2：遷移至 newResetKey 且 downvotes 歸零、hits 保留
+    assert.equal(ledger.entries[oldResetKey], undefined);
+    assert.equal(ledger.entries[newResetKey]?.hits, 1);
+    assert.equal(ledger.entries[newResetKey]?.downvotes, 0);
+    assert.equal(ledger.entries[newResetKey]?.lastResetReason, "修正誤導說法");
+  });
 });

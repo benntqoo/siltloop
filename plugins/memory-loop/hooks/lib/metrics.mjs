@@ -11,6 +11,7 @@ import {
   loadUtilityLedger,
   lookupMemoryUtility,
   memoryEntryKey,
+  resolveLastHitMs,
 } from "./utility.mjs";
 
 export const METRICS_FILENAME = ".metrics.jsonl";
@@ -157,10 +158,10 @@ export function collectRetirementCandidates({
       });
     }
 
-    // 條件 3：長期零命中（非 [pin] 條目，> 90 天零命中）
+    // 條件 3：長期零命中（非 [pin] 條目，> 90 天零命中；以 lastHitAt 判定，不受 UPVOTE/DOWNVOTE 覆蓋）
     if (!isPinned) {
       const hits = Number.isFinite(uEntry?.hits) ? uEntry.hits : 0;
-      const lastUsedMs = uEntry?.lastUsedAt ? Date.parse(uEntry.lastUsedAt) : NaN;
+      const lastHitMs = resolveLastHitMs(uEntry);
       const entryDateMs = latestDateMs(raw);
 
       if (hits === 0 && entryDateMs > 0 && now - entryDateMs > zeroHitWindowMs) {
@@ -169,8 +170,8 @@ export function collectRetirementCandidates({
           code: "zero_hit_90d",
           detail: `距建立日已 ${days} 天（> ${zeroHitDays} 天）且零命中`,
         });
-      } else if (Number.isFinite(lastUsedMs) && now - lastUsedMs > zeroHitWindowMs) {
-        const days = Math.floor((now - lastUsedMs) / DAY_MS);
+      } else if (hits > 0 && Number.isFinite(lastHitMs) && now - lastHitMs > zeroHitWindowMs) {
+        const days = Math.floor((now - lastHitMs) / DAY_MS);
         reasons.push({
           code: "zero_hit_90d",
           detail: `距上次命中已 ${days} 天（> ${zeroHitDays} 天）且期間零命中`,
@@ -237,15 +238,17 @@ export function computeMemoryMetrics(ctx, {
 
   for (const ev of distillEvents) {
     const merged = Number.isFinite(ev.mergedCount) ? Math.max(0, ev.mergedCount) : 0;
-    const inboxTotal = Number.isFinite(ev.inboxTotal) ? Math.max(0, ev.inboxTotal) : merged;
-    const verified = Number.isFinite(ev.verifiedCount) ? Math.max(0, ev.verifiedCount) : 0;
-    const prefCount = Number.isFinite(ev.preferenceCount) ? Math.max(0, ev.preferenceCount) : 0;
+    const rawInboxTotal = Number.isFinite(ev.inboxTotal) ? Math.max(0, ev.inboxTotal) : merged;
+    const inboxTotal = Math.max(rawInboxTotal, merged);
+    const prefCount = Number.isFinite(ev.preferenceCount) ? Math.min(merged, Math.max(0, ev.preferenceCount)) : 0;
+    const eligible = Math.max(0, merged - prefCount);
+    const verified = Number.isFinite(ev.verifiedCount) ? Math.min(eligible, Math.max(0, ev.verifiedCount)) : 0;
     const rawChars = Number.isFinite(ev.rawInboxChars) ? Math.max(0, ev.rawInboxChars) : 0;
 
     totalMerged += merged;
     totalInbox += inboxTotal;
     totalVerified += verified;
-    totalEligibleForVerify += Math.max(0, merged - prefCount);
+    totalEligibleForVerify += eligible;
     totalRawInboxChars += rawChars;
   }
 
@@ -271,14 +274,14 @@ export function computeMemoryMetrics(ctx, {
   }
   const repeatPitfallStatus = repeatPitfallCount === 0 ? "OK" : "RED";
 
-  // 4. 條目存活與命中率（30 天）
+  // 4. 條目存活與命中率（30 天；以 lastHitAt 判定，不受 UPVOTE/DOWNVOTE 覆蓋）
   const activeCount = activeEntries.length;
   let hitEntries30d = 0;
   for (const ent of activeEntries) {
     const lookup = lookupMemoryUtility(effectiveLedger, ent.raw ?? "");
     const u = lookup?.entry;
     if (!u || !Number.isFinite(u.hits) || u.hits < 1) continue;
-    const ms = Date.parse(u.lastUsedAt);
+    const ms = resolveLastHitMs(u);
     if (Number.isFinite(ms) && now - ms <= WINDOW_30D_MS) {
       hitEntries30d += 1;
     }

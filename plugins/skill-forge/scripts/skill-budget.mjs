@@ -705,9 +705,12 @@ export function computeSkillMetrics(result, {
     const upvotes = Number.isFinite(u?.upvotes) ? Math.max(0, u.upvotes) : 0;
     const downvotes = Number.isFinite(u?.downvotes) ? Math.max(0, u.downvotes) : 0;
     const rawUtility = upvotes - 2 * downvotes;
-    const lastUsedMs = u?.lastUsedAt ? Date.parse(u.lastUsedAt) : NaN;
+    const lastHitMs =
+      u && Object.prototype.hasOwnProperty.call(u, "lastHitAt")
+        ? (u.lastHitAt ? Date.parse(u.lastHitAt) : NaN)
+        : (hits > 0 && u?.lastUsedAt ? Date.parse(u.lastUsedAt) : NaN);
 
-    if (hits >= 1 && Number.isFinite(lastUsedMs) && now - lastUsedMs <= WINDOW_30D_MS) {
+    if (hits >= 1 && Number.isFinite(lastHitMs) && now - lastHitMs <= WINDOW_30D_MS) {
       hitSkills30d += 1;
     }
 
@@ -726,9 +729,9 @@ export function computeSkillMetrics(result, {
 
     let staleZeroHit = false;
     let ageDays = 0;
-    if (Number.isFinite(lastUsedMs) && now - lastUsedMs > zeroHitWindowMs) {
+    if (hits > 0 && Number.isFinite(lastHitMs) && now - lastHitMs > zeroHitWindowMs) {
       staleZeroHit = true;
-      ageDays = Math.floor((now - lastUsedMs) / DAY_MS);
+      ageDays = Math.floor((now - lastHitMs) / DAY_MS);
     } else if (hits === 0) {
       try {
         const mtimeMs = statSync(e.file).mtimeMs;
