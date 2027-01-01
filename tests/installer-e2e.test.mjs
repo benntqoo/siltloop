@@ -1251,3 +1251,205 @@ test("M3 審查修復（S1/S2/S4/S5）：無鎖檔壞預算 exit 1、異家鎖�
   assert.equal(altBudget.severity, "PASS");
   assert.match(altBudget.message, /可確定 1 條/, "應計入 alt-zcode 註冊表的 alt-skill（與 --config-root 同根）");
 });
+
+test("M4 MiniMax 全鏈沙箱：全組件安裝、共享 .agents/skills、shim 實跑（guardrails / memory-loop / skill-forge）、D7 遮蔽警告與 owned-only 卸載", () => {
+  const fakeRepo = makeTempRepoCopy();
+  const scratch = tmp("inst-e2e-m4-minimax-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  const lockPath = join(fakeProj, ".agents", ".siltloop-lock.json");
+
+  mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+  mkdirSync(join(fakeHome, ".minimax", "plugins"), { recursive: true });
+  mkdirSync(join(fakeProj, ".git"), { recursive: true });
+  mkdirSync(join(fakeProj, ".agents", "memory"), { recursive: true });
+  writeFileSync(join(fakeProj, ".agents", "memory", "MEMORY.md"), "# Memory\n- Use pnpm in this repo.\n");
+  writeFileSync(
+    join(fakeProj, ".agents", "guardrails.json"),
+    JSON.stringify({
+      version: 1,
+      context: ["本專案禁止 npm install"],
+      rules: [
+        { tool: "Bash", pattern: "^\\s*npm\\s+install\\b", action: "deny", reason: "請改用 pnpm" },
+        { tool: "Bash|Write", pattern: "\\.env$", action: "deny", reason: "禁止寫入 .env" },
+        { tool: "bash", pattern: "^\\s*rm\\s+-rf\\b", action: "deny", reason: "禁止危險刪除" },
+      ],
+    }),
+  );
+
+  // 使用者自訂外掛（驗證 owned-only 卸載不誤刪）
+  const customPlug = join(fakeProj, ".minimax", "plugins", "my-custom-plugin");
+  mkdirSync(customPlug, { recursive: true });
+  writeFileSync(join(customPlug, "keep.txt"), "user-owned\n");
+
+  // 1. 同時安裝 antigravity + minimax（--scope project）
+  const inst = runCliInCopy(
+    ["install", "--harness", "antigravity,minimax", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(inst.exitCode, 0, JSON.stringify(inst.payload));
+
+  const sharedCross = join(fakeProj, ".agents", "skills", "cross-review");
+  const sharedDoc = join(fakeProj, ".agents", "skills", "doc-protocol");
+  LINKS.push(sharedCross, sharedDoc);
+  assert.equal(isLink(sharedCross), true);
+  assert.equal(isLink(sharedDoc), true);
+
+  // 3 個插件＋4 個子代理皆落於 .minimax/plugins/
+  for (const dirName of [
+    "memory-loop",
+    "project-guardrails",
+    "skill-forge",
+    "siltloop-agent-implementer",
+    "siltloop-agent-researcher",
+    "siltloop-agent-spec-reviewer",
+    "siltloop-agent-standards-reviewer",
+  ]) {
+    assert.equal(existsSync(join(fakeProj, ".minimax", "plugins", dirName, ".minimax-plugin", "plugin.json")), true, `缺少 ${dirName}`);
+  }
+
+  // 2. doctor --harness minimax 全綠
+  const docOk = runCliInCopy(
+    ["doctor", "--harness", "minimax", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(docOk.exitCode, 0, JSON.stringify(docOk.payload));
+  assert.equal(docOk.payload.hardFails, 0);
+  assert.ok(docOk.payload.checks.some((c) => c.code === "D5" && c.subject === "minimax:project:plugin:memory-loop" && c.severity === "PASS"));
+  assert.ok(docOk.payload.checks.some((c) => c.code === "D5" && c.subject === "minimax:project:subagent:implementer" && c.severity === "PASS"));
+
+  // 3. 實跑已安裝的 memory-loop shim（SessionStart）
+  const mlDir = join(fakeProj, ".minimax", "plugins", "memory-loop");
+  const mlRun = spawnSync(process.execPath, [join(mlDir, "shims", "minimax-hook.mjs"), "recall-memory"], {
+    cwd: fakeProj,
+    input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "mm-1", cwd: fakeProj }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: mlDir, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(mlRun.status, 0, mlRun.stderr);
+  const mlOut = JSON.parse(mlRun.stdout);
+  assert.equal(mlOut.hookSpecificOutput.hookEventName, "SessionStart");
+  assert.match(mlOut.hookSpecificOutput.additionalContext, /Use pnpm in this repo/);
+
+  // 4. 實跑已安裝的 project-guardrails shim（PreToolUse：小寫 bash / write 被標準 Bash / Bash|Write 規則攔截，且原生小寫 bash 規則也生效）
+  const pgDir = join(fakeProj, ".minimax", "plugins", "project-guardrails");
+  const pgBash = spawnSync(process.execPath, [join(pgDir, "shims", "minimax-hook.mjs"), "pretooluse-guard"], {
+    cwd: fakeProj,
+    input: JSON.stringify({
+      hook_event_name: "PreToolUse",
+      session_id: "mm-pg",
+      cwd: fakeProj,
+      tool_name: "bash",
+      tool_input: { command: "npm install lodash" },
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: pgDir, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(pgBash.status, 0, pgBash.stderr);
+  const pgBashOut = JSON.parse(pgBash.stdout);
+  assert.equal(pgBashOut.hookSpecificOutput.hookEventName, "PreToolUse");
+  assert.equal(pgBashOut.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(pgBashOut.hookSpecificOutput.permissionDecisionReason, /請改用 pnpm/);
+
+  const pgWrite = spawnSync(process.execPath, [join(pgDir, "shims", "minimax-hook.mjs"), "pretooluse-guard"], {
+    cwd: fakeProj,
+    input: JSON.stringify({
+      hook_event_name: "PreToolUse",
+      session_id: "mm-pg",
+      cwd: fakeProj,
+      tool_name: "write",
+      tool_input: { path: join(fakeProj, ".env"), content: "KEY=1" },
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: pgDir, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(pgWrite.status, 0, pgWrite.stderr);
+  assert.equal(JSON.parse(pgWrite.stdout).hookSpecificOutput.permissionDecision, "deny");
+
+  const pgNative = spawnSync(process.execPath, [join(pgDir, "shims", "minimax-hook.mjs"), "pretooluse-guard"], {
+    cwd: fakeProj,
+    input: JSON.stringify({
+      hook_event_name: "PreToolUse",
+      session_id: "mm-pg",
+      cwd: fakeProj,
+      tool_name: "bash",
+      tool_input: { command: "rm -rf /tmp/demo" },
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: pgDir, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(pgNative.status, 0, pgNative.stderr);
+  assert.equal(JSON.parse(pgNative.stdout).hookSpecificOutput.permissionDecision, "deny");
+
+  // 5. 實跑已安裝的 skill-forge shim（SessionStart 與 Stop 指向 .agents/skills；stop_hook_active=true 靜默放行）
+  const sfDir = join(fakeProj, ".minimax", "plugins", "skill-forge");
+  const sfData = join(scratch, "sf-data");
+  const sfSs = spawnSync(process.execPath, [join(sfDir, "shims", "minimax-hook.mjs"), "session-skill-rules"], {
+    cwd: fakeProj,
+    input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "mm-sf", cwd: fakeProj, source: "compact" }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: sfDir, PLUGIN_DATA: sfData, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(sfSs.status, 0, sfSs.stderr);
+  const sfSsOut = JSON.parse(sfSs.stdout);
+  assert.equal(sfSsOut.hookSpecificOutput.hookEventName, "SessionStart");
+  assert.match(sfSsOut.hookSpecificOutput.additionalContext, /\.agents\/skills/);
+  assert.doesNotMatch(sfSsOut.hookSpecificOutput.additionalContext, /\.zcode\/skills/);
+
+  const richReply =
+    "已完成 src/adapters/minimax.mjs 與 src/shims/minimax-hook.mjs 實作，踩坑根因是 MiniMax 原生工具名必須為小寫，正确的是透過 shim 正規化並在測試驗證通過。";
+  const sfStop1 = spawnSync(process.execPath, [join(sfDir, "shims", "minimax-hook.mjs"), "stop-skill-nudge"], {
+    cwd: fakeProj,
+    input: JSON.stringify({
+      hook_event_name: "Stop",
+      session_id: "mm-sf-1",
+      cwd: fakeProj,
+      stop_hook_active: false,
+      last_assistant_message: richReply,
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: sfDir, PLUGIN_DATA: sfData, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(sfStop1.status, 0, sfStop1.stderr);
+  const sfStopOut1 = JSON.parse(sfStop1.stdout);
+  assert.equal(sfStopOut1.decision, "block");
+  assert.match(sfStopOut1.reason, /\.agents\/skills/);
+  assert.doesNotMatch(sfStopOut1.reason, /\.zcode\/(?:skills|commands)/);
+
+  const sfStop2 = spawnSync(process.execPath, [join(sfDir, "shims", "minimax-hook.mjs"), "stop-skill-nudge"], {
+    cwd: fakeProj,
+    input: JSON.stringify({
+      hook_event_name: "Stop",
+      session_id: "mm-sf-2",
+      cwd: fakeProj,
+      stop_hook_active: true,
+      last_assistant_message: richReply,
+    }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: sfDir, PLUGIN_DATA: sfData, PLUGIN_TELEMETRY: "off" },
+  });
+  assert.equal(sfStop2.status, 0, sfStop2.stderr);
+  assert.equal(sfStop2.stdout.trim(), "", "stop_hook_active=true 必須靜默放行");
+
+  // 6. 原生 .minimax/skills/cross-review 存在時 → doctor D7 輸出 native_first 遮蔽 WARN
+  mkdirSync(join(fakeProj, ".minimax", "skills", "cross-review"), { recursive: true });
+  writeFileSync(join(fakeProj, ".minimax", "skills", "cross-review", "SKILL.md"), "---\nname: cross-review\ndescription: native\n---\n");
+  const docShadow = runCliInCopy(
+    ["doctor", "--harness", "minimax", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(docShadow.exitCode, 0);
+  assert.ok(docShadow.payload.checks.some((c) => c.code === "D7" && c.severity === "WARN" && c.message.includes("遮蔽")));
+
+  // 7. 卸載 minimax：共享 .agents/skills/* 因 antigravity 引用保留；.minimax/plugins 內 7 個受管插件清除；自訂插件完好
+  const unMm = runCliInCopy(
+    ["uninstall", "--harness", "minimax", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(unMm.exitCode, 0);
+  assert.equal(isLink(sharedCross), true, "antigravity 仍持有引用，不可刪除共享技能連結");
+  assert.equal(isLink(sharedDoc), true);
+  assert.equal(existsSync(join(fakeProj, ".minimax", "plugins", "memory-loop")), false);
+  assert.equal(existsSync(join(fakeProj, ".minimax", "plugins", "siltloop-agent-implementer")), false);
+  assert.equal(readFileSync(join(customPlug, "keep.txt"), "utf-8"), "user-owned\n", "owned-only 卸載絕不可動使用者自訂插件");
+});

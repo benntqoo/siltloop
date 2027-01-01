@@ -10,6 +10,7 @@ import { ADAPTERS } from "../src/adapters/index.mjs";
 import { antigravityAdapter } from "../src/adapters/antigravity.mjs";
 import { codexAdapter } from "../src/adapters/codex.mjs";
 import { geminiCliAdapter } from "../src/adapters/gemini-cli.mjs";
+import { minimaxAdapter } from "../src/adapters/minimax.mjs";
 import { opencodeAdapter } from "../src/adapters/opencode.mjs";
 import { workbuddyAdapter } from "../src/adapters/workbuddy.mjs";
 import { checkZcodeMetadataBudget, reconcileZcodeMarketplace, zcodeAdapter } from "../src/adapters/zcode.mjs";
@@ -17,9 +18,15 @@ import { createDirLink, removeLinkOnly } from "../src/core/fs-ops.mjs";
 import { hashDirectory } from "../src/core/hash.mjs";
 import { detectRunningHost } from "../src/core/host-detect.mjs";
 import { buildZcodePayload, mapAgyToolToZcode, translateOutput } from "../src/shims/antigravity-hook.mjs";
+import {
+  buildSiltloopPayload as buildMinimaxPayload,
+  mapMinimaxToolToZcode,
+  translateOutput as translateMinimaxOutput,
+} from "../src/shims/minimax-hook.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SHIM_PATH = join(REPO_ROOT, "src", "shims", "antigravity-hook.mjs");
+const MINIMAX_SHIM_PATH = join(REPO_ROOT, "src", "shims", "minimax-hook.mjs");
 
 const MADE = [];
 function tmp(prefix) {
@@ -290,14 +297,14 @@ test("antigravity-hook shim（R9+R10）：正常轉譯＋子鉤子非零失敗�
   assert.match(rSlow.stderr, /\[antigravity-hook fail_open\].*reason=timeout/);
 });
 
-test("M1/M2/M3 capabilities 契約斷言（adapter-skills-spec §2.1 & subagent-hook-support §4.3）：6 個 adapter 齊全、排除 gemini-desktop", () => {
+test("M1/M2/M3/M4 capabilities 契約斷言（adapter-skills-spec §2.1 & subagent-hook-support §4.3）：7 個 adapter 齊全、排除 gemini-desktop", () => {
   const VALID_PRECEDENCE = new Set(["same", "agents_first", "native_first", "native_only"]);
   const VALID_SCOPE = new Set(["project", "user"]);
   const VALID_MODE = new Set(["junction", "copy"]);
   const VALID_HOOK_LOC = new Set(["plugin_root", "settings_json", "hooks_json", "js_plugin"]);
   const VALID_SUBAGENT_FMT = new Set(["markdown", "toml", "extension", "none"]);
 
-  assert.deepEqual([...ADAPTERS.keys()], ["antigravity", "codex", "opencode", "gemini-cli", "workbuddy", "zcode"]);
+  assert.deepEqual([...ADAPTERS.keys()], ["antigravity", "codex", "opencode", "gemini-cli", "workbuddy", "zcode", "minimax"]);
   assert.equal(ADAPTERS.has("gemini-desktop"), false, "D-SK2：消費版 Gemini Desktop 必須明確排除");
 
   for (const [id, adapter] of ADAPTERS) {
@@ -392,6 +399,43 @@ test("M1/M2/M3 capabilities 契約斷言（adapter-skills-spec §2.1 & subagent-
   assert.equal(zcodeAdapter.capabilities.supportsJunction, "unverified");
   assert.equal(zcodeAdapter.capabilities.maxSkillDepth, 1);
   assert.equal(zcodeAdapter.capabilities.requiresProjectTrust, false);
+
+  // M4：minimax 全欄核對（adapter-skills-spec §2.2 + subagent-hook-support §1/§2/§4.3 + Local Plugin V1）
+  assert.equal(minimaxAdapter.capabilities.plugins, true);
+  assert.deepEqual(minimaxAdapter.capabilities.hookEvents, [
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "SubagentStart",
+    "SubagentStop",
+    "Stop",
+    "PreCompact",
+    "PostCompact",
+  ]);
+  assert.equal(minimaxAdapter.capabilities.hookHandlerType, "command");
+  assert.equal(minimaxAdapter.capabilities.hookProtocol, "claude_snake_json");
+  assert.equal(minimaxAdapter.capabilities.hookConfigLocation, "hooks_json");
+  assert.equal(minimaxAdapter.capabilities.hookTrustGate, false);
+  assert.equal(minimaxAdapter.capabilities.subagentFormat, "markdown");
+  assert.equal(minimaxAdapter.capabilities.skills, true);
+  assert.equal(minimaxAdapter.capabilities.rulesUser, true);
+  assert.equal(minimaxAdapter.capabilities.rulesProject, true);
+  assert.equal(minimaxAdapter.capabilities.subagents, true);
+  assert.equal(minimaxAdapter.capabilities.commands, false);
+  assert.equal(minimaxAdapter.capabilities.mcp, true);
+  assert.equal(minimaxAdapter.capabilities.skillPrecedence, "workspace_first");
+  assert.equal(minimaxAdapter.capabilities.projectSkillsDir, ".agents/skills");
+  assert.equal(minimaxAdapter.capabilities.nativeProjectSkillsDir, ".minimax/skills");
+  assert.equal(minimaxAdapter.capabilities.userSkillsDir, "~/.agents/skills");
+  assert.equal(minimaxAdapter.capabilities.defaultSkillScope, "project");
+  assert.equal(minimaxAdapter.capabilities.nativeVsAgentsPrecedence, "native_first");
+  assert.equal(minimaxAdapter.capabilities.defaultSkillMode, "junction");
+  assert.equal(minimaxAdapter.capabilities.supportsJunction, "unverified");
+  assert.equal(minimaxAdapter.capabilities.maxSkillDepth, 1);
+  assert.equal(minimaxAdapter.capabilities.requiresProjectTrust, false);
 });
 
 test("M2 首批技能 Adapter（codex / opencode / gemini-cli / workbuddy）plan 與 detect 契約", () => {
@@ -884,4 +928,288 @@ test("M3 zcodeAdapter GUI marketplace 對帳（不碰 cache）：缺註冊表、
 
   // 4. 全程絕對未碰 plugins/cache/
   assert.equal(hashDirectory(cacheDir), cacheBefore, "GUI marketplace 對帳絕不可修改 plugins/cache/");
+});
+
+test("M4 minimaxAdapter.plan：全組件（3 插件＋2 技能＋4 子代理）Local Plugin V1 契約驗證", () => {
+  const scratch = tmp("inst-m4-mm-plan-");
+  const fakeHome = join(scratch, "home");
+  const fakeProj = join(scratch, "proj");
+  mkdirSync(join(fakeHome, ".minimax"), { recursive: true });
+  mkdirSync(fakeProj, { recursive: true });
+
+  const actions = minimaxAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "user",
+    mode: "auto",
+    homeDir: fakeHome,
+    projectRoot: fakeProj,
+  });
+  assert.equal(actions.length, 9);
+
+  // 1. memory-loop
+  const ml = actions.find((a) => a.name === "memory-loop");
+  assert.ok(ml);
+  assert.equal(ml.kind, "plugin");
+  assert.equal(ml.mode, "copy");
+  assert.equal(ml.targetPath, join(fakeHome, ".minimax", "plugins", "memory-loop"));
+  const mlManifest = JSON.parse(ml.files[".minimax-plugin/plugin.json"]);
+  assert.equal(mlManifest.schemaVersion, 1);
+  assert.equal(mlManifest.name, "memory-loop");
+  assert.equal(mlManifest.icon, "icon.png");
+  assert.equal(mlManifest.category, "Code");
+  assert.deepEqual(mlManifest.hooks, ["hooks/hooks.json"]);
+  assert.deepEqual(mlManifest.skills, ["skills/memory-add/SKILL.md", "skills/memory-loop/SKILL.md"]);
+  assert.ok(Buffer.isBuffer(ml.files["icon.png"]) && ml.files["icon.png"][0] === 0x89 && ml.files["icon.png"][1] === 0x50);
+  assert.ok(ml.files["shims/minimax-hook.mjs"]);
+  assert.doesNotMatch(ml.files["skills/memory-add/SKILL.md"], /installed_plugins\.json/);
+  assert.doesNotMatch(ml.files["skills/memory-add/SKILL.md"], /\$ARGUMENTS/);
+  const mlHooks = JSON.parse(ml.files["hooks/hooks.json"]);
+  const mlSs = mlHooks.hooks.SessionStart[0].hooks[0];
+  assert.equal(mlSs.type, "command");
+  assert.match(mlSs.command, /minimax-hook\.mjs" recall-memory/);
+  assert.match(mlSs.commandWindows, /minimax-hook\.mjs" recall-memory/);
+  assert.ok(Number.isInteger(mlSs.timeout) && mlSs.timeout >= 1 && mlSs.timeout <= 10);
+
+  // 2. project-guardrails
+  const pg = actions.find((a) => a.name === "project-guardrails");
+  assert.ok(pg);
+  assert.equal(pg.kind, "plugin");
+  const pgHooks = JSON.parse(pg.files["hooks/hooks.json"]);
+  assert.equal(pgHooks.hooks.SessionStart[0].hooks.length, 2);
+  assert.equal(pgHooks.hooks.PreToolUse[0].matcher, undefined, "PreToolUse 應省略 matcher 以攔截所有工具");
+  assert.match(pgHooks.hooks.PreToolUse[0].hooks[0].command, /pretooluse-guard/);
+  assert.match(pg.files["skills/guardrails/SKILL.md"], /minimax-hook\.mjs/);
+
+  // 3. skill-forge（D-SK1 渲染態無 .zcode/skills 或 .zcode/commands 殘留）
+  const sf = actions.find((a) => a.name === "skill-forge");
+  assert.ok(sf);
+  assert.equal(sf.kind, "plugin");
+  const sfHooks = JSON.parse(sf.files["hooks/hooks.json"]);
+  assert.equal(sfHooks.hooks.SessionStart[0].matcher, "compact|clear");
+  assert.equal(sfHooks.hooks.Stop[0].matcher, undefined, "Stop 應省略 matcher");
+  assert.equal(sfHooks.hooks.Stop[0].hooks[0].timeout, 8);
+  for (const [rel, content] of Object.entries(sf.files)) {
+    if (rel.startsWith("scripts/") || rel === "icon.png") continue;
+    const text = Buffer.isBuffer(content) ? content.toString("utf-8") : String(content);
+    const checkText = rel.endsWith(".mjs")
+      ? text
+          .split(/\r?\n/)
+          .filter((l) => !/^\s*(?:\/\/|\*)/.test(l))
+          .join("\n")
+      : text;
+    assert.doesNotMatch(checkText, /\.zcode[\\/](?:skills|commands)/, `skill-forge 渲染檔 ${rel} 不得殘留 .zcode/skills 或 .zcode/commands`);
+  }
+
+  // 4. 2 standalone skills（共享 ~/.agents/skills 或 .agents/skills，預設 junction）
+  for (const sk of ["cross-review", "doc-protocol"]) {
+    const act = actions.find((a) => a.name === sk);
+    assert.ok(act);
+    assert.equal(act.kind, "skill");
+    assert.equal(act.mode, "junction");
+    assert.equal(act.targetPath, join(fakeHome, ".agents", "skills", sk));
+  }
+
+  // 5. 4 subagents（Local Plugin V1 Agent-only package + 小寫原生工具名）
+  for (const sub of ["implementer", "researcher", "spec-reviewer", "standards-reviewer"]) {
+    const act = actions.find((a) => a.name === sub);
+    assert.ok(act, `缺少子代理 ${sub}`);
+    assert.equal(act.kind, "subagent");
+    assert.equal(act.mode, "copy");
+    const m = JSON.parse(act.files[".minimax-plugin/plugin.json"]);
+    assert.equal(m.schemaVersion, 1);
+    assert.deepEqual(m.agents, [`agents/${sub}.md`]);
+    assert.ok(`${m.name}:${sub}`.length <= 64);
+    const agentMd = act.files[`agents/${sub}.md`];
+    assert.ok(agentMd);
+    assert.match(agentMd, new RegExp(`^name: ${sub}$`, "m"));
+    assert.match(agentMd, /^\s+-\s+read$/m);
+    assert.match(agentMd, /^\s+-\s+bash$/m);
+    assert.match(agentMd, /^x-mavis:\n  displayName: /m);
+    assert.doesNotMatch(agentMd, /^\s+-\s+(?:Read|Edit|Write|Bash|Skill|WebFetch|WebSearch|task|Task)$/m);
+    assert.ok(act.degraded.length > 0);
+  }
+  const resAct = actions.find((a) => a.name === "researcher");
+  assert.ok(resAct.degraded.some((d) => d.includes("tools:WebSearch dropped")));
+
+  // 6. project scope 落點（.minimax/plugins/ + .agents/skills/）
+  const projActions = minimaxAdapter.plan({
+    repoRoot: REPO_ROOT,
+    scope: "project",
+    only: ["memory-loop", "cross-review"],
+    homeDir: fakeHome,
+    projectRoot: fakeProj,
+  });
+  const projMl = projActions.find((a) => a.name === "memory-loop");
+  assert.equal(projMl.targetPath, join(fakeProj, ".minimax", "plugins", "memory-loop"));
+  assert.match(projMl.files["skills/memory-add/SKILL.md"], /\.minimax/);
+  assert.doesNotMatch(projMl.files["skills/memory-add/SKILL.md"], /homedir\(\)/);
+  assert.equal(projActions.find((a) => a.name === "cross-review").targetPath, join(fakeProj, ".agents", "skills", "cross-review"));
+});
+
+test("M4 minimax-hook shim：工具名正規化、輸出校驗與非零失敗／缺失／逾時 fail-open", () => {
+  assert.equal(mapMinimaxToolToZcode("bash"), "Bash");
+  assert.equal(mapMinimaxToolToZcode("write"), "Write");
+  assert.equal(mapMinimaxToolToZcode("edit"), "Edit");
+  assert.equal(mapMinimaxToolToZcode("read"), "Read");
+  assert.equal(mapMinimaxToolToZcode("web_fetch"), "WebFetch");
+  assert.equal(mapMinimaxToolToZcode("custom_mcp"), "custom_mcp");
+
+  const payload = buildMinimaxPayload({
+    hook_event_name: "PreToolUse",
+    cwd: "/ws/demo",
+    tool_name: "write",
+    tool_input: { path: "a/.env", content: "SECRET=1" },
+  });
+  assert.equal(payload.tool_name, "Write");
+  assert.equal(payload.raw_tool_name, "write");
+  assert.equal(payload.tool_input.file_path, "a/.env");
+
+  assert.deepEqual(
+    translateMinimaxOutput("SessionStart", JSON.stringify({ hookSpecificOutput: { additionalContext: "hi" } })),
+    { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "hi" } },
+  );
+  assert.deepEqual(
+    translateMinimaxOutput("PreToolUse", JSON.stringify({ hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "no" } })),
+    { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "no" } },
+  );
+  assert.deepEqual(
+    translateMinimaxOutput("Stop", JSON.stringify({ decision: "block", reason: "distill" })),
+    { decision: "block", reason: "distill" },
+  );
+  assert.equal(translateMinimaxOutput("SessionStart", ""), null);
+  assert.equal(translateMinimaxOutput("SessionStart", "{broken"), null);
+
+  // 子行程 fail-open 實測：broken / missing / timeout 皆 exit 0 + 空 stdout + stderr fail_open
+  const fakePlugin = tmp("inst-mm-shim-fail-");
+  mkdirSync(join(fakePlugin, "hooks"), { recursive: true });
+  writeFileSync(
+    join(fakePlugin, "hooks", "broken.mjs"),
+    'process.stdout.write(JSON.stringify({hookSpecificOutput:{additionalContext:"must-not-leak"}})); process.stderr.write("boom"); process.exit(1);\n',
+  );
+  writeFileSync(join(fakePlugin, "hooks", "slow.mjs"), "setTimeout(() => {}, 5000);\n");
+
+  const rBroken = spawnSync(process.execPath, [MINIMAX_SHIM_PATH, "broken"], {
+    input: JSON.stringify({ hook_event_name: "SessionStart", cwd: fakePlugin }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: fakePlugin },
+  });
+  assert.equal(rBroken.status, 0);
+  assert.equal(rBroken.stdout.trim(), "");
+  assert.match(rBroken.stderr, /\[minimax-hook fail_open\].*reason=child_failed/);
+
+  const rMissing = spawnSync(process.execPath, [MINIMAX_SHIM_PATH, "no-such-hook"], {
+    input: JSON.stringify({ hook_event_name: "SessionStart", cwd: fakePlugin }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: fakePlugin },
+  });
+  assert.equal(rMissing.status, 0);
+  assert.equal(rMissing.stdout.trim(), "");
+  assert.match(rMissing.stderr, /\[minimax-hook fail_open\].*reason=hook_not_found/);
+
+  const rSlow = spawnSync(process.execPath, [MINIMAX_SHIM_PATH, "slow"], {
+    input: JSON.stringify({ hook_event_name: "SessionStart", cwd: fakePlugin }),
+    encoding: "utf-8",
+    env: { ...process.env, PLUGIN_ROOT: fakePlugin, HARNESS_SHIM_TIMEOUT_MS: "120" },
+  });
+  assert.equal(rSlow.status, 0);
+  assert.equal(rSlow.stdout.trim(), "");
+  assert.match(rSlow.stderr, /\[minimax-hook fail_open\].*reason=timeout/);
+});
+
+test("M4 minimaxAdapter detect / host-detect / checkContract：優先序、junction、hooks.json 與契約檢查", () => {
+  const scratch = tmp("inst-m4-mm-detect-");
+  const fakeHome = join(scratch, "home");
+  const envData = join(scratch, "env-minimax");
+  const cliData = join(scratch, "cli-minimax");
+  mkdirSync(fakeHome, { recursive: true });
+  mkdirSync(envData, { recursive: true });
+  mkdirSync(cliData, { recursive: true });
+
+  // 1. 全空 → installed=false
+  const d0 = minimaxAdapter.detect({ homeDir: fakeHome, env: {} });
+  assert.equal(d0.installed, false);
+  assert.equal(d0.resolvedFrom, "default_home_missing");
+
+  // 2. MINIMAX_DATA_DIR 優先於 default_home；--home 優先於 env；--config-root 最高
+  const dEnv = minimaxAdapter.detect({ homeDir: fakeHome, env: { MINIMAX_DATA_DIR: envData } });
+  assert.equal(dEnv.installed, true);
+  assert.equal(dEnv.resolvedFrom, "env");
+  assert.equal(dEnv.configRoot, envData);
+
+  const dHomeExp = minimaxAdapter.detect({ homeDir: fakeHome, homeExplicit: true, env: { MINIMAX_DATA_DIR: envData } });
+  assert.equal(dHomeExp.resolvedFrom, "cli_home");
+  assert.equal(dHomeExp.configRoot, join(fakeHome, ".minimax"));
+
+  const dCli = minimaxAdapter.detect({ homeDir: fakeHome, homeExplicit: true, configRoot: cliData, env: { MINIMAX_DATA_DIR: envData } });
+  assert.equal(dCli.resolvedFrom, "cli_flag");
+  assert.equal(dCli.configRoot, cliData);
+
+  // 3. junction 連結偵測
+  const realMm = join(scratch, "real-mm");
+  mkdirSync(realMm, { recursive: true });
+  const linkMm = join(fakeHome, ".minimax");
+  createDirLink(realMm, linkMm);
+  try {
+    const dLink = minimaxAdapter.detect({ homeDir: fakeHome, env: {} });
+    assert.equal(dLink.installed, true);
+    assert.equal(dLink.isLink, true);
+    assert.equal(dLink.resolvedConfigRoot, realpathSync(realMm));
+  } finally {
+    removeLinkOnly(linkMm);
+  }
+
+  // 4. host-detect 辨識 MiniMax Code.exe 與 mcode.exe
+  const mmHost = detectRunningHost("minimax", {
+    listProcesses: () => ({ ok: true, names: ["MiniMax Code.exe", "node.exe"], method: "mock" }),
+  });
+  assert.equal(mmHost.running, true);
+  assert.deepEqual(mmHost.matchedProcesses, ["MiniMax Code.exe"]);
+
+  // 5. checkContract：用戶級 hooks.json 缺少 enabled:true → WARN；壞 JSON → FAIL；啟用合法 → PASS
+  mkdirSync(join(fakeHome, ".minimax"), { recursive: true });
+  const userHooksPath = join(fakeHome, ".minimax", "hooks.json");
+  writeFileSync(userHooksPath, JSON.stringify({ hooks: {} }));
+  const cNoEnabled = minimaxAdapter.checkContract({ homeDir: fakeHome, env: {} }, []);
+  assert.ok(cNoEnabled.some((c) => c.severity === "WARN" && c.message.includes('"enabled": true')));
+
+  writeFileSync(userHooksPath, JSON.stringify({ enabled: true, hooks: {} }));
+  const cOk = minimaxAdapter.checkContract({ homeDir: fakeHome, env: {} }, []);
+  assert.ok(cOk.some((c) => c.severity === "PASS" && c.subject === userHooksPath));
+
+  writeFileSync(userHooksPath, "{ broken");
+  const cBad = minimaxAdapter.checkContract({ homeDir: fakeHome, env: {} }, []);
+  assert.ok(cBad.some((c) => c.severity === "FAIL" && c.subject === userHooksPath));
+  rmSync(userHooksPath, { force: true });
+
+  // 6. checkContract：subagent 含大寫工具名或無效圖示必回 FAIL
+  const badSub = join(scratch, "bad-sub");
+  mkdirSync(join(badSub, ".minimax-plugin"), { recursive: true });
+  mkdirSync(join(badSub, "agents"), { recursive: true });
+  writeFileSync(
+    join(badSub, ".minimax-plugin", "plugin.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      name: "siltloop-agent-implementer",
+      version: "1.0.0",
+      description: "desc",
+      author: "test",
+      icon: "icon.png",
+      category: "Code",
+      exampleQueries: ["run"],
+      apps: [],
+      mcpServers: [],
+      skills: [],
+      agents: ["agents/implementer.md"],
+    }),
+  );
+  writeFileSync(
+    join(badSub, "icon.png"),
+    Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"),
+  );
+  writeFileSync(join(badSub, "agents", "implementer.md"), "---\nname: implementer\ndescription: x\ntools:\n  - Read\n---\nbody\n");
+  const cBadSub = minimaxAdapter.checkContract(
+    { homeDir: fakeHome, env: {} },
+    [{ id: "minimax:user:subagent:implementer", kind: "subagent", name: "implementer", targetPath: badSub }],
+  );
+  assert.ok(cBadSub.some((c) => c.severity === "FAIL" && c.message.includes("原生小寫工具名")));
 });
