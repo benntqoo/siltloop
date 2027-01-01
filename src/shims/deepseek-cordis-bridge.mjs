@@ -108,11 +108,15 @@ export function runSiltloopHook(hookName, pluginRoot, payload, { timeoutMs, env 
   }
   const effectiveTimeout = Number(timeoutMs ?? env?.HARNESS_SHIM_TIMEOUT_MS) || 8000;
   try {
+    const childEnv = { ...env, PLUGIN_ROOT: pluginRoot };
+    if (childEnv.PLUGIN_DATA && !childEnv.ZCODE_PLUGIN_DATA) {
+      childEnv.ZCODE_PLUGIN_DATA = childEnv.PLUGIN_DATA;
+    }
     const r = spawnSync(process.execPath, [targetHook], {
       input: JSON.stringify(payload),
       encoding: "utf-8",
       timeout: effectiveTimeout,
-      env: { ...env, PLUGIN_ROOT: pluginRoot },
+      env: childEnv,
       windowsHide: true,
     });
     if (r.error || r.status !== 0) {

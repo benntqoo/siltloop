@@ -164,6 +164,21 @@ export function buildZcodePayload(agyPayload, fallbackEvent = "SessionStart") {
     }
     out.tool_input = toolInput;
   }
+  if (eventName === "PostToolUse") {
+    const rawResp = p.toolResult ?? p.toolResponse ?? p.tool_response ?? p.result;
+    if (rawResp !== undefined && out.tool_response === undefined) {
+      out.tool_response = rawResp;
+    } else if (
+      out.tool_response === undefined &&
+      (p.exitCode !== undefined || p.isError !== undefined || p.output !== undefined)
+    ) {
+      out.tool_response = {
+        ...(p.exitCode !== undefined ? { exitCode: p.exitCode } : {}),
+        ...(p.isError !== undefined ? { isError: p.isError } : {}),
+        ...(p.output !== undefined ? { output: p.output } : {}),
+      };
+    }
+  }
   return out;
 }
 
@@ -200,6 +215,22 @@ export function translateOutput(eventName, zcodeStdout) {
     const reason = parsed.hookSpecificOutput?.permissionDecisionReason;
     if (dec === "deny" || dec === "ask" || dec === "allow" || dec === "force_ask") {
       return reason ? { decision: dec, reason: String(reason) } : { decision: dec };
+    }
+    return {};
+  }
+
+  if (eventName === "PostToolUse") {
+    const ctx = parsed.hookSpecificOutput?.additionalContext;
+    if (typeof ctx === "string" && ctx.trim()) {
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: ctx,
+            },
+          },
+        ],
+      };
     }
     return {};
   }

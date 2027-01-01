@@ -132,7 +132,7 @@ const SUBCOMMANDS = ["status", "add", "pending", "clear-inbox", "audit", "search
 
 const VALUE_FLAGS = new Set([
   "--type", "--fact", "--evidence", "--cwd", "--supersedes", "--confidence",
-  "--signal", "--verify-kind", "--verify-ref",
+  "--signal", "--verify", "--verify-kind", "--verify-ref",
   "--topic", "--path", "--from", "--match", "--match-file", "--reason", "--replaced-by",
   "--out", "--max-chars", "--threshold", "--max-age", "--stale-days", "--content",
 ]);
@@ -207,9 +207,8 @@ export function main(argv = process.argv.slice(2), { stdinText } = {}) {
 
     if (sub === "status") return statusOf(ctx, { maxChars, threshold, maxAgeDays });
     if (sub === "add") {
-      const cliVerify = a["verify-kind"] || a["verify-ref"]
-        ? { kind: a["verify-kind"], ref: a["verify-ref"] }
-        : undefined;
+      const cliVerify = parseCliVerify(a.verify, a["verify-kind"], a["verify-ref"]);
+      if (cliVerify?.error) return cliVerify;
       if (a["stdin-json"]) {
         const parsed = parseStdinJsonPayload(stdinText);
         if (parsed.error) return parsed;
@@ -221,7 +220,7 @@ export function main(argv = process.argv.slice(2), { stdinText } = {}) {
           confidence: parsed.data.confidence ?? a.confidence,
           supersedes: parsed.data.supersedes ?? a.supersedes,
           signal: parsed.data.signal ?? a.signal,
-          verify: parsed.data.verify ?? cliVerify,
+          verify: parsed.data.verify ?? cliVerify?.value,
         });
       }
       return addFact(ctx, {
@@ -232,7 +231,7 @@ export function main(argv = process.argv.slice(2), { stdinText } = {}) {
         confidence: a.confidence,
         supersedes: a.supersedes,
         signal: a.signal,
-        verify: cliVerify,
+        verify: cliVerify?.value,
       });
     }
     if (sub === "pending") return { records: listInbox(ctx) };
@@ -290,6 +289,28 @@ export function main(argv = process.argv.slice(2), { stdinText } = {}) {
   } catch (e) {
     return { error: String(e?.message ?? e) };
   }
+}
+
+function parseCliVerify(verifyShorthand, verifyKind, verifyRef) {
+  if (verifyKind !== undefined || verifyRef !== undefined) {
+    return { value: { kind: verifyKind, ref: verifyRef } };
+  }
+  if (verifyShorthand === undefined || verifyShorthand === null) return { value: undefined };
+  const raw = String(verifyShorthand).trim();
+  if (!raw) return { error: "--verify 不能为空，格式为 <file_exists|commit|command>:<ref> 或 JSON 对象" };
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw);
+      return { value: parsed };
+    } catch (e) {
+      return { error: `--verify JSON 解析失败：${String(e?.message ?? e)}` };
+    }
+  }
+  const idx = raw.indexOf(":");
+  if (idx <= 0 || idx === raw.length - 1) {
+    return { error: `--verify 格式非法「${raw}」—— 请使用 <file_exists|commit|command>:<ref>（例如 file_exists:src/app.mjs）` };
+  }
+  return { value: { kind: raw.slice(0, idx).trim(), ref: raw.slice(idx + 1).trim() } };
 }
 
 function parseStdinJsonPayload(raw) {

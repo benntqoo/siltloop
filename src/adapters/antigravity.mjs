@@ -204,6 +204,20 @@ function buildSkillForgeFiles(repoRoot, scope) {
           },
         ],
       },
+      "skill-forge-posttool": {
+        PostToolUse: [
+          {
+            matcher: "*",
+            hooks: [
+              {
+                type: "command",
+                command: "node ./shims/antigravity-hook.mjs posttooluse-signal",
+                timeout: 5,
+              },
+            ],
+          },
+        ],
+      },
       "skill-forge-stop": {
         Stop: [
           {
@@ -767,6 +781,10 @@ export const antigravityAdapter = {
           if (g && g.PreToolUse !== undefined && !isGroupedMatcherList(g.PreToolUse)) {
             contractOk = false;
             checks.push({ severity: "FAIL", subject: e.id, message: "hooks.json 的 PreToolUse 不符合 Antigravity 分組 matcher+hooks 契約" });
+          }
+          if (g && g.PostToolUse !== undefined && !isGroupedMatcherList(g.PostToolUse)) {
+            contractOk = false;
+            checks.push({ severity: "FAIL", subject: e.id, message: "hooks.json 的 PostToolUse 不符合 Antigravity 分組 matcher+hooks 契約" });
           }
           if (g && g.Stop !== undefined && !isFlatCommandList(g.Stop)) {
             contractOk = false;

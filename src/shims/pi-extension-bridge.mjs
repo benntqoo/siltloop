@@ -88,6 +88,8 @@ export function buildSiltloopPayload(eventType, event = {}, ctx = {}) {
       out.tool_response = {
         content: event?.content ?? [],
         isError: Boolean(event?.isError),
+        ...(event?.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
+        ...(event?.details && typeof event.details === "object" ? { details: event.details } : {}),
       };
     }
     return out;
@@ -127,11 +129,15 @@ export function runSiltloopHook(hookName, pluginRoot, payload, { timeoutMs, env 
   }
   const effectiveTimeout = Number(timeoutMs ?? env?.HARNESS_SHIM_TIMEOUT_MS) || 8000;
   try {
+    const childEnv = { ...env, PLUGIN_ROOT: pluginRoot };
+    if (childEnv.PLUGIN_DATA && !childEnv.ZCODE_PLUGIN_DATA) {
+      childEnv.ZCODE_PLUGIN_DATA = childEnv.PLUGIN_DATA;
+    }
     const r = spawnSync(process.execPath, [targetHook], {
       input: JSON.stringify(payload),
       encoding: "utf-8",
       timeout: effectiveTimeout,
-      env: { ...env, PLUGIN_ROOT: pluginRoot },
+      env: childEnv,
       windowsHide: true,
     });
     if (r.error || r.status !== 0) {
@@ -234,7 +240,7 @@ export function createPiExtension({
       pi.registerCommand(`siltloop-${pluginName}`, {
         description:
           commandDescription ??
-          `Show siltloop ${pluginName} Pi extension bridge status (SessionStart=${sessionHooks.length}, PreToolUse=${preToolHooks.length}, Stop=${stopHooks.length})`,
+          `Show siltloop ${pluginName} Pi extension bridge status (SessionStart=${sessionHooks.length}, PreToolUse=${preToolHooks.length}, PostToolUse=${postToolHooks.length}, Stop=${stopHooks.length})`,
         handler: async () => {},
       });
     }

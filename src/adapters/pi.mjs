@@ -200,10 +200,11 @@ function buildSkillForgeFiles(repoRoot) {
     pluginName: "skill-forge",
     hooks: {
       SessionStart: ["session-skill-rules"],
+      PostToolUse: ["posttooluse-signal"],
       Stop: ["stop-skill-nudge"],
     },
     commandDescription:
-      "siltloop skill-forge Pi extension bridge (SessionStart + Stop via agent_before_settle)",
+      "siltloop skill-forge Pi extension bridge (SessionStart + PostToolUse signal capture + Stop via agent_before_settle)",
   });
 
   return { version: manifest.version, files, sourceDir: srcRoot };

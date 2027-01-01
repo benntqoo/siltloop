@@ -144,7 +144,10 @@ function buildProjectGuardrailsFiles(repoRoot) {
 function buildSkillForgeFiles(repoRoot) {
   const srcRoot = join(repoRoot, "plugins", "skill-forge");
   const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
-  const hooks = { SessionStart: ["session-skill-rules"] };
+  const hooks = {
+    SessionStart: ["session-skill-rules"],
+    PostToolUse: ["posttooluse-signal"],
+  };
   const files = {};
 
   copyHooksAndBridge(files, srcRoot, repoRoot);

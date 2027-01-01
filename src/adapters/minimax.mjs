@@ -367,6 +367,11 @@ function buildSkillForgeFiles(repoRoot, scope, locatorOpts = {}) {
             hooks: [makeMinimaxHookCommand("session-skill-rules", 5)],
           },
         ],
+        PostToolUse: [
+          {
+            hooks: [makeMinimaxHookCommand("posttooluse-signal", 5)],
+          },
+        ],
         Stop: [
           {
             hooks: [makeMinimaxHookCommand("stop-skill-nudge", 8)],

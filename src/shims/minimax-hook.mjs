@@ -120,6 +120,19 @@ export function translateOutput(eventName, childStdout) {
     return null;
   }
 
+  if (eventName === "PostToolUse") {
+    const ctx = parsed.hookSpecificOutput?.additionalContext;
+    if (typeof ctx === "string" && ctx.trim()) {
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PostToolUse",
+          additionalContext: ctx,
+        },
+      };
+    }
+    return null;
+  }
+
   if (eventName === "Stop" || eventName === "SubagentStop") {
     if (parsed.decision === "block") {
       return parsed.reason ? { decision: "block", reason: String(parsed.reason) } : { decision: "block" };

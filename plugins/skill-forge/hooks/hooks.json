@@ -1,5 +1,5 @@
 {
-  "description": "skill-forge hooks: re-inject distillation rules after compaction, and nudge once per session when a task deserved a skill but got none.",
+  "description": "skill-forge hooks: re-inject distillation rules after compaction, capture external signals on PostToolUse, and nudge once per session on Stop.",
   "hooks": {
     "SessionStart": [
       {
@@ -9,6 +9,18 @@
             "type": "process",
             "command": "node",
             "args": ["${ZCODE_PLUGIN_ROOT}/hooks/session-skill-rules.mjs"],
+            "timeoutMs": 5000
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "node",
+            "args": ["${ZCODE_PLUGIN_ROOT}/hooks/posttooluse-signal.mjs"],
             "timeoutMs": 5000
           }
         ]

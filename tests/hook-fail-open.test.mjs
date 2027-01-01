@@ -171,6 +171,22 @@ const HOOKS = [
     control: (out) => assert.match(out.stdout, /\[skill-forge\] 上下文已被压缩/),
   },
   {
+    name: "posttooluse-signal.mjs（skill-forge）",
+    file: "../plugins/skill-forge/hooks/posttooluse-signal.mjs",
+    plugin: "skill-forge",
+    telemetry: "pass",
+    payload: (cwd) => ({
+      hook_event_name: "PostToolUse",
+      cwd,
+      session_id: `sess_posttool_${process.pid}`,
+      tool_name: "Bash",
+      tool_input: { command: "npm test" },
+      tool_response: { exitCode: 1 },
+    }),
+    fault: { module: "node:fs", fn: "existsSync", suffix: ".git" },
+    control: (out) => assert.equal(out.stdout, ""),
+  },
+  {
     name: "stop-skill-nudge.mjs（skill-forge）",
     file: "../plugins/skill-forge/hooks/stop-skill-nudge.mjs",
     plugin: "skill-forge",
