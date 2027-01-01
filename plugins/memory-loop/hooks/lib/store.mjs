@@ -26,9 +26,23 @@ const INBOX_DIR = "inbox";
 const COMMIT_SHA_RE = /^[0-9a-fA-F]{7,40}$/;
 
 const DESTRUCTIVE_CMD_PATTERNS = [
-  /(?:^|[;&|]\s*|\s)(?:rm|rmdir|del|erase|rd|shred|mkfs|dd|format|diskpart|remove-item|clear-content|set-content|out-file|truncate|mv|move-item|rename-item|chmod|chown)\b/i,
-  /\bgit\s+(?:push|reset\s+--hard|clean|checkout\s+--|branch\s+-D|rebase|cherry-pick|revert|commit|merge|tag\s+-d)\b/i,
-  /(?:^|[^0-9&>])>>?(?!&)/,
+  // 多行注入、命令替换、反引号子壳
+  /[\r\n`]|\$\(/,
+  // 破坏性文件/目录/权限命令（含路径前缀、引号包裹、Windows 后缀与子壳括号）
+  /(?:^|[;&|(\s])(?:["']?(?:[A-Za-z]:)?(?:[^\s"'/\\]*[/\\])*["']?)?(?:rm|rmdir|del|erase|rd|shred|mkfs|dd|format|diskpart|remove-item|clear-content|set-content|add-content|new-item|out-file|truncate|mv|move-item|rename-item|copy-item|cp|chmod|chown|tee|touch|xargs|eval|exec|iex|invoke-expression)(?:\.exe|\.cmd|\.bat|\.ps1)?\b/i,
+  // 二次外壳调用（bash -c / sh -c / cmd /c / powershell -c 等）
+  /(?:^|[;&|(\s])(?:["']?(?:[A-Za-z]:)?(?:[^\s"'/\\]*[/\\])*["']?)?(?:(?:ba|z|da|a)?sh(?:\.exe)?\s+-[a-z]*c\b|cmd(?:\.exe)?\s+\/[ck]\b|(?:powershell|pwsh)(?:\.exe)?\s+-(?:c|command|enc|encodedcommand)\b)/i,
+  // sed 原地修改
+  /(?:^|[;&|(\s/\\])sed(?:\.exe)?\b[^\n;|&]*\s-i\b/i,
+  // git 破坏性子命令（允许中间夹带 -C / -c / --git-dir 等全局参数）
+  /\bgit(?:\.exe)?(?:\s+(?:-[A-Za-z](?:\s+\S+)?|--[a-z-]+(?:=\S+)?))*\s+(?:push|reset|clean|checkout|restore|branch\s+-[dD]|rebase|cherry-pick|revert|commit|merge|tag\s+-d|stash\s+(?:drop|clear|pop)|switch\s+-f|am|apply|rm|mv)\b/i,
+  // 包发布/撤销
+  /\b(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:publish|unpublish|deprecate)\b/i,
+  // 重定向写文件（含 1> / 2> / &> / >| / 无空格 >file，放行 2>&1 / 1>&2 / => / ->）
+  /(?<![=-])>>?\|?(?!&\d)/,
+  // 内联脚本（如 node -e / python -c）中的破坏性文件系统或子进程调用
+  /\b(?:rmSync|unlinkSync|unlink|rmdirSync|writeFileSync|writeFile|appendFileSync|truncateSync|renameSync|execSync|spawnSync|child_process)\b/,
+  /\b(?:os\.remove|os\.unlink|shutil\.rmtree|subprocess\.)\b/,
 ];
 
 /** 检查 command 类 verify 指令是否包含破坏性写入。 */

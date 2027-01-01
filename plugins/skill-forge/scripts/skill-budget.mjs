@@ -21,7 +21,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { normPath, resolveSkillTarget } from "../hooks/lib/project.mjs";
 
@@ -413,15 +413,28 @@ export function lintReport(result) {
   return lines.join("\n");
 }
 
-const VERIFY_HEADING_RE = /^#{1,4}\s+.*(?:驗證|验证|verify|verification|檢驗|检验|測試|测试)/i;
+const VERIFY_HEADING_RE = /^#{1,4}\s+.*(?:驗證|验证|verify|verification|檢驗|检验|測試|测试|驗收|验收)/i;
 const MANUAL_VERIFY_RE = /^\s*(?:[-*]\s+)?manual-verify\s*:\s*(\S.*)$/im;
-const SHELL_FENCE_RE = /```(?:bash|sh|shell|zsh|powershell|pwsh|cmd)\r?\n([\s\S]*?)```/i;
+const VERIFY_INLINE_RE = /^\s*(?:[-*]\s+)?(?:\*\*)?(?:驗證|验证|verify|verification|檢驗|检验|驗收|验收)(?:\*\*)?\s*[:：].*`[^`\n]+`/im;
+
+function hasExecutableFence(sectionText) {
+  for (const m of sectionText.matchAll(/```[^\r\n]*\r?\n([\s\S]*?)```/g)) {
+    const hasCmdLine = m[1]
+      .split(/\r?\n/)
+      .some((line) => {
+        const t = line.trim();
+        return t.length > 0 && !t.startsWith("#") && !t.startsWith("//");
+      });
+    if (hasCmdLine) return true;
+  }
+  return false;
+}
 
 /**
  * 检查 SKILL.md 可验证契约（v2 §3.2 闸门 2）：
  * - 正文或 metadata 显式标注 `manual-verify: <原因>` → 通过（manual-verify）
- * - 正文含验证节（含代码块或反引号命令）或可执行 shell 代码块 → 通过（executable）
- * - 否则不通过
+ * - 正文含验证节（含非空代码块或反引号命令）或显式验证行（`验证: \`...\``）→ 通过（executable）
+ * - 否则不通过（禁止仅凭普通步骤中的任意 shell 代码块回退放行）
  */
 export function checkVerifyContract(text) {
   const source = String(text ?? "").replace(/^\uFEFF/, "");
@@ -441,15 +454,14 @@ export function checkVerifyContract(text) {
       secLines.push(lines[j]);
     }
     const secText = secLines.join("\n");
-    if (/```[\s\S]+?```/.test(secText) || /`[^`\n]+`/.test(secText)) {
+    if (hasExecutableFence(secText) || /`[^`\n]+`/.test(secText)) {
       return { ok: true, mode: "executable", reason: "" };
     }
   }
-  const shellMatch = SHELL_FENCE_RE.exec(body);
-  if (shellMatch && shellMatch[1].trim().length > 0) {
+  if (VERIFY_INLINE_RE.test(body)) {
     return { ok: true, mode: "executable", reason: "" };
   }
-  return { ok: false, mode: "missing", reason: "SKILL.md 缺少可执行验证指令（或显式 manual-verify: <原因>）" };
+  return { ok: false, mode: "missing", reason: "SKILL.md 缺少可执行验证指令（需在验证节含命令，或显式标注 manual-verify: <原因>）" };
 }
 
 /**
@@ -492,20 +504,27 @@ export function checkSkillAdmission(skillDir, {
   const isSymlink = lstatSync(skillFile).isSymbolicLink();
   if (isSymlink) errors.push("SKILL.md 必须为实体文件，禁止单档 symlink");
 
+  let matchedBase = null;
   let depthOk = true;
   for (const relBase of [".agents/skills", ".zcode/skills"]) {
     const baseAbs = resolve(target.root, relBase);
     const rel = relative(baseAbs, skillFile).replace(/\\/g, "/");
-    if (!rel.startsWith("..") && !rel.startsWith("/")) {
+    if (rel && !isAbsolute(rel) && rel !== ".." && !rel.startsWith("../")) {
+      matchedBase = relBase;
       const segs = rel.split("/");
       if (segs.length !== 2) {
         depthOk = false;
-        errors.push(`技能目录深度超出单层（depth=1）限制：${rel}`);
+        errors.push(`技能目录层级不合规（要求单层 depth=1）：${rel}`);
       } else if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(segs[0])) {
         warnings.push(`技能目录名建议使用 kebab-case：${segs[0]}`);
       }
       break;
     }
+  }
+  const inAllowedRoot = matchedBase !== null;
+  if (!inAllowedRoot) {
+    depthOk = false;
+    errors.push(`技能落点不合规：必须位于项目根的 .agents/skills/<name>/SKILL.md（或 .zcode/skills/<name>/SKILL.md），实际路径：${skillFile}`);
   }
 
   let gitIgnored = false;
@@ -578,7 +597,7 @@ export function checkSkillAdmission(skillDir, {
     errors,
     warnings,
     checks: {
-      location: { ok: !isSymlink && depthOk && !gitIgnored, isSymlink, depthOk, gitIgnored },
+      location: { ok: !isSymlink && inAllowedRoot && depthOk && !gitIgnored, inAllowedRoot, base: matchedBase, isSymlink, depthOk, gitIgnored },
       verifyContract,
       lint: { ok: rank === "OK", rank, ...lint },
       budget: {

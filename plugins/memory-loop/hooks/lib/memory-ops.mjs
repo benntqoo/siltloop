@@ -997,11 +997,13 @@ export function applyDeltaPlan(ctx, plan, {
         errors.push(`操作 #${idx + 1} (ADD) 缺少 entry`);
         continue;
       }
-      if (referencedRecords.length > 0 && !allowConflicts && !op.resolveConflict) {
+      if (referencedRecords.length > 0) {
         const foundConflicts = detectConflicts(ctx, referencedRecords);
         for (const c of foundConflicts) {
           conflicts.push({ opIndex: idx, ...c });
-          errors.push(`[CONFLICT] 候选 ${c.inboxId} 与活跃记忆冲突（${c.reason}），不可直接 ADD，建议改采 ${c.suggestedOp}`);
+          if (!allowConflicts) {
+            errors.push(`[CONFLICT] 候选 ${c.inboxId} 与活跃记忆冲突（${c.reason}），不可直接 ADD，建议改采 ${c.suggestedOp}`);
+          }
         }
       }
       const sec = sections.find((s) => s.title.toLowerCase() === sectionTitle.toLowerCase());
@@ -1116,10 +1118,9 @@ export function applyDeltaPlan(ctx, plan, {
   const currentChars = memExists ? originalRaw.trim().length : 0;
   const resultChars = nextContent.trim().length;
 
-  // 第 3 步：预算检查（超 maxChars 且无对应 ARCHIVE 时预检中止）
-  const hasArchiveOp = operations.some((op) => String(op?.op ?? "").trim().toUpperCase() === "ARCHIVE");
-  if (resultChars > maxChars && !hasArchiveOp && resultChars > currentChars && !forceOverBudget) {
-    errors.push(`写入后超出 maxChars 上限（${resultChars}/${maxChars} 字符）且无对应 ARCHIVE 动作`);
+  // 第 3 步：预算检查（写入后超 maxChars 且未净缩减时预检中止，禁止以空洞 ARCHIVE 绕过）
+  if (resultChars > maxChars && resultChars >= currentChars && !forceOverBudget) {
+    errors.push(`写入后超出 maxChars 上限（${resultChars}/${maxChars} 字符），需通过 ARCHIVE 或精简将总长降至上限内或净缩减`);
   }
 
   if (dryRun) {

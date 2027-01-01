@@ -75,8 +75,36 @@ test("store.mjs：signal 與 verify 欄位校驗、重複補齊與 removeInboxId
   assert.match(normalizeVerify({ kind: "command", ref: "git push origin main" }).error, /破坏性写入/);
   assert.match(normalizeVerify({ kind: "command", ref: "git reset --hard HEAD~1" }).error, /破坏性写入/);
   assert.match(normalizeVerify({ kind: "command", ref: "echo hi > out.txt" }).error, /破坏性写入/);
-  assert.equal(isDestructiveCommand("npm test"), false);
-  assert.equal(isDestructiveCommand("node --test tests/store.test.mjs"), false);
+  // S4 回歸：防止重定向 fd、路徑前綴、引號、命令替換、多行、git 全局旗標、二次外殼、內聯 fs 寫入等繞過
+  for (const bypass of [
+    "echo hi 1>out.txt",
+    "echo hi 2>err.txt",
+    "echo hi &>all.txt",
+    "echo hi>out.txt",
+    "/bin/rm -rf .",
+    "\"rm\" -rf .",
+    "echo $(rm -rf .)",
+    "echo `rm -rf .`",
+    "echo ok\nrm -rf .",
+    "git -C . push origin main",
+    "git -c core.autocrlf=false reset --hard HEAD",
+    "git --git-dir=.git clean -fd",
+    "bash -c \"rm -rf .\"",
+    "echo ok | tee out.txt",
+    "node -e \"require('fs').rmSync('a')\"",
+  ]) {
+    assert.equal(isDestructiveCommand(bypass), true, `應攔截破壞性繞過指令：${bypass}`);
+  }
+  for (const safe of [
+    "npm test",
+    "node --test tests/store.test.mjs",
+    "node -e \"process.exit(0)\"",
+    "git status",
+    "git -C . diff --stat",
+    "pytest -q 2>&1",
+  ]) {
+    assert.equal(isDestructiveCommand(safe), false, `不應誤攔安全驗證指令：${safe}`);
+  }
 
   // 合法 signal + verify 與重複寫入補齊
   withRepo({}, (_root, ctx) => {
@@ -307,7 +335,7 @@ test("applyDeltaPlan：VERIFIED/UNVERIFIED 阻擋、未點名條目逐字保留�
     assert.equal(forced.applied, true);
     assert.equal(forced.removedInboxCount, 1);
 
-    // 4. CONFLICT 候選不可直接 ADD，改採 SUPERSEDE 才放行
+    // 4. CONFLICT 候選不可直接 ADD（即使計畫 JSON 自帶 resolveConflict: true 也不可旁路），改採 SUPERSEDE 才放行
     const conflictFact = addFact(ctx, {
       type: "convention",
       fact: "改採新 Delta 規範",
@@ -318,6 +346,19 @@ test("applyDeltaPlan：VERIFIED/UNVERIFIED 阻擋、未點名條目逐字保留�
     });
     assert.equal(conflictAdd.blocked, true);
     assert.match(conflictAdd.error, /\[CONFLICT\]/);
+
+    // S5 回歸：plan JSON 內自填 resolveConflict: true 不得旁路衝突阻擋
+    const conflictBypass = applyDeltaPlan(ctx, {
+      operations: [{ op: "ADD", section: "坑与约定", entry: "- 企圖旁路衝突（2027-01-02）", inboxIds: [conflictFact.id], resolveConflict: true }],
+    });
+    assert.equal(conflictBypass.blocked, true);
+    assert.match(conflictBypass.error, /\[CONFLICT\]/);
+    // 僅顯式傳入呼叫端 allowConflicts: true 才可放行，且 dryRun 仍回報衝突清單
+    const conflictExplicitDry = applyDeltaPlan(ctx, {
+      operations: [{ op: "ADD", section: "坑与约定", entry: "- 顯式放行衝突（2027-01-02）", inboxIds: [conflictFact.id] }],
+    }, { dryRun: true, allowConflicts: true });
+    assert.equal(conflictExplicitDry.ok, true);
+    assert.equal(conflictExplicitDry.conflicts.length, 1);
   });
 });
 
@@ -343,6 +384,23 @@ test("applyDeltaPlan：歸檔失敗時中止改寫 MEMORY.md（先歸檔後改�
     assert.equal(over.blocked, true);
     assert.match(over.error, /超出 maxChars 上限/);
     assert.equal(readFileSync(join(ctx.memoryDir, "MEMORY.md"), "utf-8"), mem);
+
+    // S3 回歸：即使夾帶一條小 ARCHIVE，只要寫入後仍超 maxChars 且未淨縮減，一樣必須阻擋
+    const dummyArchiveBypass = applyDeltaPlan(ctx, {
+      operations: [
+        { op: "ARCHIVE", targetRef: "舊條目 A", reason: "企圖以小歸檔繞過預算" },
+        { op: "ADD", section: "坑", entry: `- ${"超長條目".repeat(40)}（2027-01-02）` },
+      ],
+    }, { maxChars: 120 });
+    assert.equal(dummyArchiveBypass.blocked, true);
+    assert.match(dummyArchiveBypass.error, /超出 maxChars 上限/);
+    assert.equal(readFileSync(join(ctx.memoryDir, "MEMORY.md"), "utf-8"), mem);
+
+    // 已超 maxChars 時，純 ARCHIVE 造成淨縮減（resultChars < currentChars）應放行，避免清理死鎖
+    const shrinkRes = applyDeltaPlan(ctx, {
+      operations: [{ op: "ARCHIVE", targetRef: "舊條目 A", reason: "清理縮減體積" }],
+    }, { maxChars: 40, now: Date.parse("2027-01-02T00:00:00Z") });
+    assert.equal(shrinkRes.applied, true);
   });
 });
 
@@ -404,10 +462,13 @@ test("skill-budget.mjs 入庫五道驗證閘：可驗證契約、Frontmatter [OK
     writeFileSync(join(dir, "SKILL.md"), content, "utf-8");
   };
 
-  // checkVerifyContract 單元檢查
+  // checkVerifyContract 單元檢查（含 S2 回歸：禁止普通步驟裡的任意 bash 區塊回退放行）
   assert.equal(checkVerifyContract("---\nname: a\ndescription: d\n---\n\n## 驗證\n```bash\nnpm test\n```\n").ok, true);
+  assert.equal(checkVerifyContract("---\nname: a\ndescription: d\n---\n\n- **驗證**：`npm test`\n").ok, true);
   assert.equal(checkVerifyContract("---\nname: a\ndescription: d\nmetadata:\n  manual-verify: 純文件審閱\n---\n\n步驟\n").mode, "manual-verify");
   assert.equal(checkVerifyContract("---\nname: a\ndescription: d\n---\n\n只有純文字步驟，沒有驗證指令。\n").ok, false);
+  assert.equal(checkVerifyContract("---\nname: a\ndescription: d\n---\n\n## 步驟\n```bash\necho hello\n```\n").ok, false, "普通步驟中的 shell 區塊不得回退通過 Gate 2");
+  assert.equal(checkVerifyContract("---\nname: a\ndescription: d\n---\n\n## 驗證\n```bash\n# 只有註解\n```\n").ok, false, "僅含註解的空驗證區塊不得通過 Gate 2");
 
   // 1. 合規技能（.agents/skills/good-skill/SKILL.md）通過
   const goodDir = join(root, ".agents", "skills", "good-skill");
@@ -460,12 +521,25 @@ test("skill-budget.mjs 入庫五道驗證閘：可驗證契約、Frontmatter [OK
   assert.equal(badRes.checks.verifyContract.ok, false);
   assert.equal(badRes.checks.lint.ok, false);
 
-  // 4. 深度 > 1 → 阻擋
+  // 4. 深度 > 1 與非法落點（S1 回歸：不在 .agents/skills 或 .zcode/skills 下）→ 阻擋
   const deepDir = join(root, ".agents", "skills", "nested", "too-deep");
   writeSkill(deepDir, "---\nname: too-deep\ndescription: ok\n---\n\nmanual-verify: test\n");
   const deepRes = checkSkillAdmission(deepDir, { home, root, appDir: noApp, budget: 20000 });
   assert.equal(deepRes.blocked, true);
   assert.equal(deepRes.checks.location.depthOk, false);
+
+  const outsideDir = join(root, "docs", "rogue-skill");
+  writeSkill(outsideDir, "---\nname: rogue-skill\ndescription: ok\n---\n\nmanual-verify: test\n");
+  const outsideRes = checkSkillAdmission(outsideDir, { home, root, appDir: noApp, budget: 20000 });
+  assert.equal(outsideRes.blocked, true);
+  assert.equal(outsideRes.checks.location.ok, false);
+  assert.equal(outsideRes.checks.location.inAllowedRoot, false);
+
+  const extDir = join(base, "external-skill");
+  writeSkill(extDir, "---\nname: external-skill\ndescription: ok\n---\n\nmanual-verify: test\n");
+  const extRes = checkSkillAdmission(extDir, { home, root, appDir: noApp, budget: 20000 });
+  assert.equal(extRes.blocked, true);
+  assert.equal(extRes.checks.location.inAllowedRoot, false);
 
   // 5. 同名用戶級遮蔽 → 阻擋
   writeSkill(join(home, ".agents", "skills", "good-skill"), "---\nname: good-skill\ndescription: user copy\n---\n\nmanual-verify: u\n");
