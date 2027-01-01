@@ -43,6 +43,8 @@ const TOOL_NAME_MAP = {
 const TEST_CMD_RE =
   /^(?:(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:test(?::[\w-]+)?|t)\b|(?:bun|deno)\s+test\b|node\s+--test\b|(?:python3?|py)\s+-m\s+(?:pytest|unittest)\b|(?:npx\s+)?(?:pytest|vitest|jest|mocha)\b|cargo\s+test\b|go\s+test\b|dotnet\s+test\b|mvn\s+test\b|(?:\.[\\/])?gradlew?(?:\.bat)?\s+test\b|rspec\b|phpunit\b|ctest\b)/i;
 
+const COMPOUND_SHELL_RE = /[;&|`<>]|\$\(/;
+
 const DESTRUCTIVE_CMD_RE =
   /[\r\n`]|\$\(|(?:^|[;&|(\s])(?:rm|rmdir|del|erase|remove-item|mv|cp|chmod|chown|eval|exec|iex)\b|\bgit\s+(?:push|reset|clean|checkout|restore|rebase|commit|merge)\b|(?<![=-])>>?\|?(?!&\d)/i;
 
@@ -50,7 +52,7 @@ export const REVIEW_FINDING_RE =
   /(?:退回|阻擋|阻挡|Blocking|Should-fix|應修|应修|MUST\s*FIX|REQUEST_CHANGES)/i;
 
 const USER_CORRECTION_RE =
-  /(?:不是這樣|不是这样|不要這樣|不要这样|別這樣|别这样|搞錯了|搞错了|說錯了|说错了|錯了[，,。！!]|错了[，,。！!]|改為|改为|以後一律|以后一律|紅線|红线|don't do that|wrong assumption|instead use|always use|never use)/i;
+  /(?:不是這樣|不是这样|不要這樣|不要这样|別這樣|别这样|搞錯了|搞错了|說錯了|说错了|弄錯了|弄错了|理解錯了|理解错了|以後一律|以后一律|這是紅線|这是红线|設為紅線|设为红线|違反紅線|违反红线|don't do that|wrong assumption|that(?:'s| is) wrong|never do that)/i;
 
 /**
  * 狀態檔所在目錄：只認宿主給的 `ZCODE_PLUGIN_DATA`（`CLAUDE_PLUGIN_DATA` 是它的別名），
@@ -99,11 +101,12 @@ export function isSkillOrCommandPath(relPath) {
 }
 
 /**
- * 識別並正規化測試指令前綴（非測試指令回傳 null）。
- * 剝除前導 `cd ... &&` 與簡單 `KEY=VAL ` 環境變數賦值，折疊空白。
+ * 識別並正規化測試指令前綴（非測試指令或含複合／重定向／子殼運算符回傳 null）。
+ * 剝除單一前導 `cd ... &&`（或 `;`）與簡單 `KEY=VAL ` 環境變數賦值，折疊空白。
  */
 export function normalizeTestCommand(rawCmd) {
   if (typeof rawCmd !== "string") return null;
+  if (/[\r\n]/.test(rawCmd)) return null;
   let cmd = rawCmd.trim().replace(/\s+/g, " ");
   if (!cmd) return null;
   // 剝除前導 cd <dir> && / ;
@@ -113,6 +116,9 @@ export function normalizeTestCommand(rawCmd) {
     cmd = cmd.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/, "");
   }
   cmd = cmd.trim();
+  // 拒絕複合指令、管線、重定向、子殼與背景執行（放行單純 2>&1 / 1>&2 串流合併）
+  const withoutFdDup = cmd.replace(/(?:^|\s)[12]>&[12](?=\s|$)/g, "");
+  if (COMPOUND_SHELL_RE.test(withoutFdDup)) return null;
   if (!TEST_CMD_RE.test(cmd)) return null;
   return cmd;
 }
@@ -368,11 +374,11 @@ export function recordPostToolUse(payload, { targetRoot, stateDir = resolveState
   } else if (tool === "Bash") {
     const rawCmd = String(input.command ?? input.CommandLine ?? input.cmd ?? "").trim();
     if (rawCmd) {
-      if (/(?:project\.mjs["']?\s+add\b|\/memory-add\b)/i.test(rawCmd)) {
+      const exitCode = extractExitCode(response);
+      if (/(?:project\.mjs["']?\s+add\b|\/memory-add\b)/i.test(rawCmd) && exitCode === 0) {
         dirty = true;
         session.memoryAdded = true;
       }
-      const exitCode = extractExitCode(response);
       if (/\bgit\s+commit\b/i.test(rawCmd) && exitCode === 0 && session.observedReviews.length > 0) {
         dirty = true;
         for (const rev of session.observedReviews) {
@@ -402,8 +408,7 @@ export function recordPostToolUse(payload, { targetRoot, stateDir = resolveState
             if (run.exitCode === 0) break;
             failCount += 1;
           }
-          const hadEdits = session.editedAfterLastFail || session.editedFiles.length > 0;
-          if (failCount >= 2 && hadEdits) {
+          if (failCount >= 2 && session.editedAfterLastFail) {
             const safeVerify =
               normCmd.length <= VERIFY_CMD_MAX_CHARS && !DESTRUCTIVE_CMD_RE.test(normCmd)
                 ? { kind: "command", ref: normCmd }
@@ -454,7 +459,7 @@ export function getSessionSignals(sessionId, stateDir = resolveStateDir()) {
 export function scanGitStatusReviewSignal(targetRoot) {
   if (!targetRoot || !existsSync(join(targetRoot, ".git"))) return null;
   try {
-    const r = spawnSync("git", ["status", "--porcelain", "-uall"], {
+    const r = spawnSync("git", ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"], {
       cwd: targetRoot,
       encoding: "utf-8",
       timeout: 1500,

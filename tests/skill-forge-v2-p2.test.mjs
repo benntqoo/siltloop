@@ -17,9 +17,13 @@ import { main as memoryCliMain } from "../plugins/memory-loop/hooks/lib/project.
 import {
   MAX_BUFFER_SESSIONS,
   MAX_SIGNALS_PER_SESSION,
+  detectUserCorrectionSignal,
+  getSessionSignals,
   loadSignalBuffer,
+  normalizeTestCommand,
   recordPostToolUse,
   saveSignalBuffer,
+  scanGitStatusReviewSignal,
   selectTopSignal,
 } from "../plugins/skill-forge/hooks/lib/signals.mjs";
 import { antigravityAdapter } from "../src/adapters/antigravity.mjs";
@@ -575,4 +579,200 @@ test("四大 adapter（antigravity / minimax / pi / deepseek）同步橋接 skil
     if (prevData2 === undefined) delete process.env.ZCODE_PLUGIN_DATA;
     else process.env.ZCODE_PLUGIN_DATA = prevData2;
   }
+});
+
+test("S1 回歸：test_red_to_green 必須在最後一次失敗後有檔案修改（editedAfterLastFail），flaky 重試不誤觸", () => {
+  const repo = tmpSandboxRepo();
+  const dataDir = tmp("sf-v2-p2-s1-");
+
+  // 情境 A：先改檔再連續失敗兩次，未再修改即轉綠（flaky 測試）→ 不應觸發
+  const sessFlaky = "sess-s1-flaky";
+  recordPostToolUse(
+    { session_id: sessFlaky, cwd: repo, tool_name: "Edit", tool_input: { file_path: "src/app.mjs" }, tool_response: { ok: true } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  recordPostToolUse(
+    { session_id: sessFlaky, cwd: repo, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 1 } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  recordPostToolUse(
+    { session_id: sessFlaky, cwd: repo, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 1 } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  const resFlaky = recordPostToolUse(
+    { session_id: sessFlaky, cwd: repo, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 0 } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  assert.equal(resFlaky.signalsAdded.length, 0, "未在最後一次失敗後改檔，不應誤觸 test_red_to_green");
+
+  // 情境 B：失敗 1 → 改檔 → 失敗 2 → 未改檔直接通過 → 不應觸發
+  const sessMidEdit = "sess-s1-midedit";
+  recordPostToolUse(
+    { session_id: sessMidEdit, cwd: repo, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 1 } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  recordPostToolUse(
+    { session_id: sessMidEdit, cwd: repo, tool_name: "Edit", tool_input: { file_path: "src/app.mjs" }, tool_response: { ok: true } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  recordPostToolUse(
+    { session_id: sessMidEdit, cwd: repo, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 1 } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  const resMidEdit = recordPostToolUse(
+    { session_id: sessMidEdit, cwd: repo, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 0 } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  assert.equal(resMidEdit.signalsAdded.length, 0, "最後一次失敗後未改檔即通過，不應誤觸 test_red_to_green");
+
+  // 情境 C：失敗 1 → 失敗 2 → 改檔 → 通過 → 應正確觸發
+  const sessValid = "sess-s1-valid";
+  recordPostToolUse(
+    { session_id: sessValid, cwd: repo, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 1 } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  recordPostToolUse(
+    { session_id: sessValid, cwd: repo, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 1 } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  recordPostToolUse(
+    { session_id: sessValid, cwd: repo, tool_name: "Edit", tool_input: { file_path: "src/app.mjs" }, tool_response: { ok: true } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  const resValid = recordPostToolUse(
+    { session_id: sessValid, cwd: repo, tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { exitCode: 0 } },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  assert.equal(resValid.signalsAdded.length, 1);
+  assert.equal(resValid.signalsAdded[0].kind, "test_red_to_green");
+});
+
+test("S2 回歸：normalizeTestCommand 拒絕複合指令、管線、重定向、子殼與換行注入", () => {
+  const rejected = [
+    "npm test && echo done",
+    "npm test || true",
+    "npm test; ls",
+    "npm test | tee out.log",
+    "npm test > out.txt",
+    "npm test < in.txt",
+    "npm test &",
+    "npm test $(whoami)",
+    "npm test `id`",
+    "npm test\nrm -rf /",
+    "npm test\r\necho pwn",
+    "cd sub && npm test && git push",
+  ];
+  for (const cmd of rejected) {
+    assert.equal(normalizeTestCommand(cmd), null, `複合／注入指令應被拒絕: ${JSON.stringify(cmd)}`);
+  }
+
+  assert.equal(normalizeTestCommand("npm test"), "npm test");
+  assert.equal(normalizeTestCommand("cd packages/core && npm test"), "npm test");
+  assert.equal(normalizeTestCommand("NODE_ENV=test node --test tests/a.test.mjs"), "node --test tests/a.test.mjs");
+  assert.equal(normalizeTestCommand("pytest -q 2>&1"), "pytest -q 2>&1");
+});
+
+test("S3 回歸：memoryAdded 僅在退出碼為 0 時記帳，失敗或未知退出碼不抑制 Stop 提示", () => {
+  const repo = tmpSandboxRepo();
+  const dataDir = tmp("sf-v2-p2-s3-");
+
+  const sessFail = "sess-s3-fail";
+  recordPostToolUse(
+    {
+      session_id: sessFail,
+      cwd: repo,
+      tool_name: "Bash",
+      tool_input: { command: "node project.mjs add --type pitfall --fact x" },
+      tool_response: { exitCode: 1, stderr: "invalid --verify" },
+    },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  assert.equal(getSessionSignals(sessFail, dataDir).memoryAdded, false, "exitCode=1 不應標記 memoryAdded");
+
+  // Stop 階段仍應能由外部訊號觸發草稿提示
+  const stopFailRes = runHook(
+    STOP_HOOK,
+    { hook_event_name: "Stop", session_id: sessFail, cwd: repo, last_assistant_message: "Done.", signal: "user_correction" },
+    { cwd: repo, dataDir },
+  );
+  assert.equal(stopFailRes.status, 0);
+  assert.equal(JSON.parse(stopFailRes.stdout).decision, "block");
+
+  const sessUnknown = "sess-s3-unknown";
+  recordPostToolUse(
+    {
+      session_id: sessUnknown,
+      cwd: repo,
+      tool_name: "Bash",
+      tool_input: { command: "node project.mjs add --type pitfall --fact x" },
+      tool_response: {},
+    },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  assert.equal(getSessionSignals(sessUnknown, dataDir).memoryAdded, false, "未知退出碼不應標記 memoryAdded");
+
+  const sessOk = "sess-s3-ok";
+  recordPostToolUse(
+    {
+      session_id: sessOk,
+      cwd: repo,
+      tool_name: "Bash",
+      tool_input: { command: "node project.mjs add --type pitfall --fact x" },
+      tool_response: { exitCode: 0 },
+    },
+    { targetRoot: repo, stateDir: dataDir },
+  );
+  assert.equal(getSessionSignals(sessOk, dataDir).memoryAdded, true, "exitCode=0 應正確標記 memoryAdded");
+});
+
+test("S4 回歸：USER_CORRECTION_RE 收緊，常見需求／報錯句不誤觸，明確糾正語句照常命中", () => {
+  const nonCorrections = [
+    "請把按鈕顏色改為藍色",
+    "將超時時間改为 5 秒",
+    "幫我檢查一下專案的紅線文件",
+    "這裡報錯了，幫我排查一下根因",
+    "編譯出錯了！請看看 log",
+    "Does this module always use ESM imports?",
+    "Can we instead use the v2 endpoint for this feature?",
+  ];
+  for (const msg of nonCorrections) {
+    assert.equal(
+      detectUserCorrectionSignal({ last_user_message: msg }),
+      null,
+      `一般訊息不應誤判為 user_correction: ${msg}`,
+    );
+  }
+
+  const corrections = [
+    "不是這樣，應該在 adapter 層做轉譯",
+    "不要這樣直接修改 MEMORY.md",
+    "你搞錯了，這個 hook 是 fail-open 的",
+    "你理解錯了，我指的是另一個模組",
+    "以後一律用 node --test 跑測試",
+    "這是紅線，絕對禁止未確認直接 push",
+    "Don't do that, keep the hook fail-open.",
+    "That's a wrong assumption about the cache.",
+    "No, that's wrong — the path must be relative.",
+  ];
+  for (const msg of corrections) {
+    const sig = detectUserCorrectionSignal({ last_user_message: msg });
+    assert.equal(sig?.kind, "user_correction", `明確糾正應命中 user_correction: ${msg}`);
+  }
+});
+
+test("S5 回歸：scanGitStatusReviewSignal 使用 -c core.quotepath=false，中文檔名審查報告不漏檢", () => {
+  const repo = tmpSandboxRepo({ withGitInit: true });
+  spawnSync("git", ["config", "core.quotepath", "true"], { cwd: repo, encoding: "utf-8" });
+  spawnSync("git", ["add", "."], { cwd: repo, encoding: "utf-8" });
+  spawnSync("git", ["commit", "-m", "init"], { cwd: repo, encoding: "utf-8" });
+
+  mkdirSync(join(repo, "docs", "review"), { recursive: true });
+  writeFileSync(join(repo, "docs", "review", "複審報告_REVIEW.md"), "# 複審\n\n結論：退回（Blocking）\n", "utf-8");
+  writeFileSync(join(repo, "src", "app.mjs"), "export const ok = 'fixed-utf8';\n", "utf-8");
+
+  const sig = scanGitStatusReviewSignal(repo);
+  assert.ok(sig, "即使 core.quotepath=true，也應透過 -c core.quotepath=false 偵測到中文檔名審查報告");
+  assert.equal(sig.kind, "review_finding");
+  assert.equal(sig.verify?.kind, "file_exists");
+  assert.equal(sig.verify?.ref, "docs/review/複審報告_REVIEW.md");
 });
