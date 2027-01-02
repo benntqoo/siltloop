@@ -4,11 +4,22 @@
   "description": "Cross-IDE agent memory, skill sedimentation, and guardrail installer",
   "type": "module",
   "license": "MIT",
+  "author": "siltloop contributors",
+  "keywords": [
+    "ai-agent",
+    "coding-agent",
+    "agent-memory",
+    "skills",
+    "guardrails",
+    "subagents",
+    "cli",
+    "cross-ide"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
   "bin": {
-    "siltloop": "./bin/siltloop.mjs"
+    "siltloop": "bin/siltloop.mjs"
   },
   "files": [
     "bin/",
@@ -24,10 +35,18 @@
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "check:links": "node scripts/check-md-links.mjs .",
-    "check:tarball": "node scripts/verify-tarball.mjs"
+    "check:tarball": "node scripts/verify-tarball.mjs",
+    "prepublishOnly": "npm test && npm run check:links && npm run check:tarball"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/benntqoo/siltloop.git"
+    "url": "git+https://github.com/benntqoo/siltloop.git"
+  },
+  "homepage": "https://github.com/benntqoo/siltloop#readme",
+  "bugs": {
+    "url": "https://github.com/benntqoo/siltloop/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

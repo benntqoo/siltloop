@@ -30,6 +30,20 @@ if (outOfScope.length) {
   process.exit(1);
 }
 
+// bin 入口必须以 #!/usr/bin/env node 开头且采用 LF 换行（CRLF 会在 Linux/macOS 上触发 /usr/bin/env: 'node\r' 失败）。
+for (const rel of binTargets) {
+  const buf = readFileSync(rel);
+  if (buf.includes(0x0d)) {
+    console.error(`❌ ${rel} 包含 CR (CRLF)，npm bin 入口必须使用 LF 换行`);
+    process.exit(1);
+  }
+  const firstLine = buf.toString("utf8").split("\n", 1)[0];
+  if (firstLine !== "#!/usr/bin/env node") {
+    console.error(`❌ ${rel} 首行应为 #!/usr/bin/env node，实为 ${JSON.stringify(firstLine)}`);
+    process.exit(1);
+  }
+}
+
 const packed = JSON.parse(sh("npm pack --dry-run --json"))[0];
 const actual = new Set(packed.files.map((f) => f.path));
 const missing = [...expected].filter((f) => !actual.has(f)).sort();
