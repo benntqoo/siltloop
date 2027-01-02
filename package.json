@@ -1,6 +1,6 @@
 {
   "name": "siltloop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Cross-IDE agent memory, skill sedimentation, and guardrail installer",
   "type": "module",
   "license": "MIT",
