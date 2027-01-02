@@ -235,6 +235,21 @@ export function collectSkills({ home = homedir(), root = process.cwd(), appDir =
   // 用户级在前：同名时用户级胜出（ZCode：first same-named skill wins，user scope has priority）。
   // 工作区落在用户目录里时（向上找不到项目标记，或标记就在 home），项目级与用户级是同一批目录 —— 不另计。
   const target = resolveSkillTarget(root);
+  const projectConfigDir = !target.isUserLevel ? join(target.root, ".zcode") : null;
+  const projectConfig = projectConfigDir ? readJson(join(projectConfigDir, "config.json")) ?? {} : {};
+  const effectiveEnabledPlugins = {
+    ...enabledPlugins,
+    ...(projectConfig?.plugins?.enabledPlugins ?? {}),
+  };
+  const resolvePluginDir = (rawDir, baseDir) => {
+    const trimmed = rawDir.trim();
+    if (trimmed === "~") return resolve(home);
+    if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+      return join(home, ...trimmed.slice(2).split(/[\\/]/));
+    }
+    return isAbsolute(trimmed) ? resolve(trimmed) : resolve(baseDir, trimmed);
+  };
+
   const userNativeSkillsDir = cliDir ? join(dirname(cli), "skills") : join(home, ".zcode", "skills");
   for (const dir of [userNativeSkillsDir, join(home, ".agents", "skills")]) {
     for (const file of skillFilesIn(dir)) add("user", file);
@@ -255,17 +270,27 @@ export function collectSkills({ home = homedir(), root = process.cwd(), appDir =
   }
 
   let scriptSkillRoots = 0;
-  for (const rawDir of config?.plugins?.dirs ?? []) {
-    if (typeof rawDir !== "string" || !rawDir.trim()) continue;
-    const resolvedDir = resolve(rawDir);
-    const manifest = readJson(join(resolvedDir, ".zcode-plugin", "plugin.json"));
-    const name = manifest?.name;
-    if (!name || enabledPlugins[`${name}@inline`] === false) continue;
-    seenPlugins.add(name);
-    if (addPlugin("plugin", resolvedDir, name)) scriptSkillRoots += 1;
+  const seenPluginDirs = new Set();
+  const dirSources = [
+    { baseDir: cli, dirs: config?.plugins?.dirs ?? [] },
+    ...(projectConfigDir ? [{ baseDir: projectConfigDir, dirs: projectConfig?.plugins?.dirs ?? [] }] : []),
+  ];
+  for (const { baseDir, dirs } of dirSources) {
+    for (const rawDir of dirs) {
+      if (typeof rawDir !== "string" || !rawDir.trim()) continue;
+      const resolvedDir = resolvePluginDir(rawDir, baseDir);
+      const dirKey = normPath(resolvedDir);
+      if (seenPluginDirs.has(dirKey)) continue;
+      seenPluginDirs.add(dirKey);
+      const manifest = readJson(join(resolvedDir, ".zcode-plugin", "plugin.json"));
+      const name = manifest?.name;
+      if (!name || effectiveEnabledPlugins[`${name}@inline`] === false) continue;
+      seenPlugins.add(name);
+      if (addPlugin("plugin", resolvedDir, name)) scriptSkillRoots += 1;
+    }
   }
   for (const row of readJson(join(cli, "plugins", "installed_plugins.json"))?.plugins ?? []) {
-    if (!row?.installPath || enabledPlugins[row.id] === false) continue;
+    if (!row?.installPath || effectiveEnabledPlugins[row.id] === false) continue;
     seenPlugins.add(row.name);
     if (addPlugin("plugin", row.installPath, row.name)) scriptSkillRoots += 1;
   }
@@ -273,7 +298,7 @@ export function collectSkills({ home = homedir(), root = process.cwd(), appDir =
   if (appDir && existsSync(appDir)) {
     const packages = join(appDir, "resources", "glm", "packages");
     const packageRoot = join(packages, "bundled-skills", "skills");
-    const skip = (name) => seenPlugins.has(name) || enabledPlugins[`${name}@${OFFICIAL}`] === false || suppressed.has(name);
+    const skip = (name) => seenPlugins.has(name) || effectiveEnabledPlugins[`${name}@${OFFICIAL}`] === false || suppressed.has(name);
     for (const e of listDirs(packages)) {
       if (e.name === "bundled-skills") continue;
       const dir = join(packages, e.name);
@@ -304,7 +329,7 @@ export function collectSkills({ home = homedir(), root = process.cwd(), appDir =
     }
     for (const file of skillFilesIn(packageRoot)) add("builtin", file);
     // 显式启用、但既不在注册表也不在应用包里的官方插件：取缓存里最高的版本
-    for (const [id, on] of Object.entries(enabledPlugins)) {
+    for (const [id, on] of Object.entries(effectiveEnabledPlugins)) {
       const [name, market] = id.split("@");
       if (on !== true || market !== OFFICIAL || skip(name)) continue;
       const base = join(cli, "plugins", "cache", OFFICIAL, name);

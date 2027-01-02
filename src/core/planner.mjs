@@ -67,17 +67,58 @@ function arrayValueEquals(a, b, matchPath = true) {
   return a === b;
 }
 
-function isConfigPatchApplied(patch) {
-  if (!patch || patch.type !== "json-array-add") return true;
-  if (!existsSync(patch.filePath)) return false;
-  try {
-    const data = JSON.parse(readFileSync(patch.filePath, "utf-8"));
-    const arr = getByDotPath(data, patch.keyPath);
-    if (!Array.isArray(arr)) return false;
-    return arr.some((item) => arrayValueEquals(item, patch.value, patch.matchPath !== false));
-  } catch {
-    return false;
+function sameConfigPatch(a, b) {
+  if (!a || !b || a.type !== b.type) return false;
+  if (a.type === "json-array-add") {
+    const matchPath = a.matchPath !== false && b.matchPath !== false;
+    return (
+      samePath(a.filePath, b.filePath) &&
+      a.keyPath === b.keyPath &&
+      arrayValueEquals(a.value, b.value, matchPath)
+    );
   }
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function configPatchesEqual(prevPatches, nextPatches) {
+  const a = Array.isArray(prevPatches) ? prevPatches : [];
+  const b = Array.isArray(nextPatches) ? nextPatches : [];
+  if (a.length !== b.length) return false;
+  return (
+    a.every((pa) => b.some((pb) => sameConfigPatch(pa, pb))) &&
+    b.every((pb) => a.some((pa) => sameConfigPatch(pa, pb)))
+  );
+}
+
+function inspectConfigPatch(patch) {
+  if (!patch || patch.type !== "json-array-add") return { status: "applied" };
+  if (!existsSync(patch.filePath)) return { status: "not_applied" };
+  let data;
+  try {
+    data = JSON.parse(readFileSync(patch.filePath, "utf-8"));
+  } catch (err) {
+    return {
+      status: "error",
+      error: new Error(
+        `無法解析設定檔 JSON（${patch.filePath}）：${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      ),
+    };
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return {
+      status: "error",
+      error: new Error(`設定檔頂層必須是 JSON 物件（${patch.filePath}）`),
+    };
+  }
+  const arr = getByDotPath(data, patch.keyPath);
+  if (!Array.isArray(arr)) return { status: "not_applied" };
+  const applied = arr.some((item) => arrayValueEquals(item, patch.value, patch.matchPath !== false));
+  return { status: applied ? "applied" : "not_applied" };
+}
+
+function isConfigPatchApplied(patch) {
+  return inspectConfigPatch(patch).status === "applied";
 }
 
 function applyConfigPatches(patches, { dryRun = false } = {}) {
@@ -119,17 +160,13 @@ function revertConfigPatches(patches, remainingEntries) {
   for (const patch of patches ?? []) {
     if (patch.type !== "json-array-add") continue;
     const stillReferenced = (remainingEntries ?? []).some((other) =>
-      (other.configPatches ?? []).some(
-        (p) =>
-          p.type === "json-array-add" &&
-          samePath(p.filePath, patch.filePath) &&
-          p.keyPath === patch.keyPath &&
-          arrayValueEquals(p.value, patch.value, patch.matchPath !== false),
-      ),
+      (other.configPatches ?? []).some((p) => sameConfigPatch(p, patch)),
     );
     if (stillReferenced) continue;
     if (!existsSync(patch.filePath)) continue;
-    if (!isConfigPatchApplied(patch)) continue;
+    const inspected = inspectConfigPatch(patch);
+    if (inspected.status === "error") throw inspected.error;
+    if (inspected.status !== "applied") continue;
     mergeJsonConfigSafe({
       filePath: patch.filePath,
       allowedPaths: [patch.keyPath],
@@ -148,6 +185,16 @@ function revertConfigPatches(patches, remainingEntries) {
       },
     });
   }
+}
+
+function revertStaleConfigPatches(prev, nextPatches, lock, entryIdStr) {
+  const prevPatches = Array.isArray(prev?.configPatches) ? prev.configPatches : [];
+  if (prevPatches.length === 0) return;
+  const next = Array.isArray(nextPatches) ? nextPatches : [];
+  const stale = prevPatches.filter((oldP) => !next.some((newP) => sameConfigPatch(oldP, newP)));
+  if (stale.length === 0) return;
+  const remainingEntries = lock.entries.filter((other) => other.id !== entryIdStr);
+  revertConfigPatches(stale, remainingEntries);
 }
 
 /** 依 adapter.capabilities 決定技能根目錄（projectSkillsDir / userSkillsDir），保留 configRoot 顯式覆寫。 */
@@ -394,7 +441,7 @@ export function executeActions(
         prev.targetType === "file" && prev.portableSha256 && act.portableSha256
           ? prev.portableSha256 === act.portableSha256
           : prev.renderedSha256 === act.renderedSha256;
-      const patchesMatch = JSON.stringify(prev.configPatches ?? []) === JSON.stringify(act.configPatches ?? []);
+      const patchesMatch = configPatchesEqual(prev.configPatches, act.configPatches);
       if (
         !force &&
         prev.mode === act.mode &&
@@ -442,6 +489,17 @@ export function executeActions(
     }
     if (Array.isArray(act.configPatches) && act.configPatches.length > 0) {
       applyConfigPatches(act.configPatches, { dryRun: true });
+    }
+    if (prev && Array.isArray(prev.configPatches) && prev.configPatches.length > 0) {
+      const nextPatches = act.configPatches ?? [];
+      const stale = prev.configPatches.filter((oldP) => !nextPatches.some((newP) => sameConfigPatch(oldP, newP)));
+      const otherEntries = lock.entries.filter((other) => other.id !== id);
+      for (const sp of stale) {
+        const stillRef = otherEntries.some((other) => (other.configPatches ?? []).some((p) => sameConfigPatch(p, sp)));
+        if (stillRef) continue;
+        const inspected = inspectConfigPatch(sp);
+        if (inspected.status === "error") throw inspected.error;
+      }
     }
     batchTargets.set(normTarget, {
       harness: act.harness,
@@ -503,6 +561,7 @@ export function executeActions(
         createDirLink(act.linkTarget, act.targetPath);
       }
 
+      revertStaleConfigPatches(prev, [], lock, id);
       const entry = {
         id,
         harness: act.harness,
@@ -545,6 +604,7 @@ export function executeActions(
         if (isLockError(err)) throw wrapLockFailure(err, hostRunning, "寫入");
         throw err;
       }
+      revertStaleConfigPatches(prev, [], lock, id);
       const fileName = basename(act.targetPath);
       const entry = {
         id,
@@ -663,6 +723,7 @@ export function executeActions(
     }
 
     const appliedPatches = applyConfigPatches(act.configPatches ?? [], { dryRun: false });
+    revertStaleConfigPatches(prev, appliedPatches, lock, id);
     const entry = {
       id,
       harness: act.harness,

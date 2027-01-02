@@ -2,7 +2,7 @@
 // 依據 docs/spec/adapter-skills-spec.md §2 & §3.2、docs/research/subagent-hook-support.md §1/§2/§4.3。
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { collectSkills, DEFAULT_BUDGET } from "../../plugins/skill-forge/scripts/skill-budget.mjs";
 import { compareAgentDefinition, mergeLocalAgentSettings, portableAgent } from "../core/agent-def.mjs";
 import { inspectConfigRoot, isLink } from "../core/fs-ops.mjs";
@@ -22,6 +22,18 @@ const ZCODE_SF_LOCATOR_RE =
 
 const samePath = (a, b) =>
   process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
+
+function isPathInside(childPath, parentPath) {
+  const c = process.platform === "win32" ? resolve(childPath).toLowerCase() : resolve(childPath);
+  const p = process.platform === "win32" ? resolve(parentPath).toLowerCase() : resolve(parentPath);
+  const rel = relative(p, c);
+  if (!rel) return true;
+  return !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function shellSingleQuote(str) {
+  return `'${String(str).replace(/'/g, "'\\''")}'`;
+}
 
 function readJsonSafe(filePath) {
   if (!existsSync(filePath)) return { exists: false, data: null, error: null };
@@ -191,6 +203,7 @@ function comparePluginTreesByteByByte(repoPluginDir, installDir) {
 }
 
 /**
+ * @deprecated 已由 N8 接管態對帳 reconcileZcodePlugins 取代；僅為既有外部呼叫相容保留。
  * 唯讀對帳 ZCode GUI marketplace 插件狀態（installed_plugins.json 與 config.json 的 enabledPlugins，並與倉內來源逐位元組比對）。
  * 嚴守「不碰 cache」原則：僅讀取註冊表與快取檔案，絕不寫入或修改 plugins/cache/。
  */
@@ -310,22 +323,43 @@ export function reconcileZcodeMarketplace({ cliDir, config = null, repoRoot = nu
 }
 
 /**
+ * 將單一 commands/*.md 內的 installed_plugins.json 動態定位式改寫為安全單引號字面量，
+ * 避免 Bash 雙引號內 $、`、"、\ 展開風險，並於改寫後斷言無 installed_plugins.json 殘留（fail-fast）。
+ */
+export function rewriteZcodeCommandLocators(raw, targetPath, { pluginName = "unknown", rel = "command.md" } = {}) {
+  const posixTarget = resolve(targetPath).replace(/\\/g, "/");
+  const jsTarget = JSON.stringify(posixTarget);
+  const mlCode = `process.stdout.write(require("path").join(${jsTarget},"hooks","lib","project.mjs"))`;
+  const sfCode = `process.stdout.write(${jsTarget})`;
+  const mlLocator = `ML=$(node -e ${shellSingleQuote(mlCode)})`;
+  const sfLocator = `SF=$(node -e ${shellSingleQuote(sfCode)})`;
+
+  const rewritten = raw
+    .replace(ZCODE_ML_LOCATOR_RE, () => mlLocator)
+    .replace(ZCODE_SF_LOCATOR_RE, () => sfLocator);
+
+  if (rewritten.includes("installed_plugins.json")) {
+    throw new Error(
+      `ZCode 插件 ${pluginName} 命令檔 ${rel} 改寫後仍殘留 installed_plugins.json（定位式正則未命中，請檢查上游命令格式）`,
+    );
+  }
+  return rewritten;
+}
+
+/**
  * 將插件 commands/*.md 內的 installed_plugins.json 動態定位式改寫為指向 siltloop 接管安裝根，
  * 讓 /memory-add、/memory-loop、/skill-audit 完全不依賴 GUI marketplace 註冊表。
  */
 function buildZcodePluginFiles(repoRoot, pluginName, targetPath) {
   const srcRoot = join(repoRoot, "plugins", pluginName);
   const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
-  const posixTarget = resolve(targetPath).replace(/\\/g, "/").replace(/'/g, "\\'");
-  const mlLocator = `ML=$(node -e "process.stdout.write(require('path').join('${posixTarget}','hooks','lib','project.mjs'))")`;
-  const sfLocator = `SF=$(node -e "process.stdout.write('${posixTarget}')")`;
 
   const files = {};
   for (const rel of walkRelativeFiles(srcRoot)) {
     const abs = join(srcRoot, ...rel.split("/"));
     if (rel.startsWith("commands/") && rel.endsWith(".md")) {
       const raw = readFileSync(abs, "utf-8");
-      files[rel] = raw.replace(ZCODE_ML_LOCATOR_RE, mlLocator).replace(ZCODE_SF_LOCATOR_RE, sfLocator);
+      files[rel] = rewriteZcodeCommandLocators(raw, targetPath, { pluginName, rel });
     } else {
       files[rel] = readFileSync(abs);
     }
@@ -344,30 +378,66 @@ function buildZcodePluginFiles(repoRoot, pluginName, targetPath) {
  */
 export function reconcileZcodePlugins({ cliDir, config = null, projectRoot = null, entries = [] }) {
   const checks = [];
+  const userConfigPath = join(cliDir, "config.json");
   const enabledPlugins = config?.plugins?.enabledPlugins ?? {};
   const userDirs = Array.isArray(config?.plugins?.dirs) ? config.plugins.dirs : [];
   const projectConfigPath = projectRoot ? join(projectRoot, ".zcode", "config.json") : null;
-  const projectCfgLoaded = projectConfigPath ? readJsonSafe(projectConfigPath) : { exists: false, data: null, error: null };
-  const projectDirs = Array.isArray(projectCfgLoaded.data?.plugins?.dirs) ? projectCfgLoaded.data.plugins.dirs : [];
-  const projectEnabledPlugins = projectCfgLoaded.data?.plugins?.enabledPlugins ?? {};
+
+  const projectCfgCache = new Map();
+  const loadProjectConfig = (cfgPath) => {
+    const key = process.platform === "win32" ? resolve(cfgPath).toLowerCase() : resolve(cfgPath);
+    if (!projectCfgCache.has(key)) {
+      projectCfgCache.set(key, readJsonSafe(cfgPath));
+    }
+    return projectCfgCache.get(key);
+  };
+
+  const defaultProjectCfg = projectConfigPath ? loadProjectConfig(projectConfigPath) : { exists: false, data: null, error: null };
+  const defaultProjectEnabled =
+    defaultProjectCfg.exists && !defaultProjectCfg.error && defaultProjectCfg.data && typeof defaultProjectCfg.data === "object" && !Array.isArray(defaultProjectCfg.data)
+      ? defaultProjectCfg.data?.plugins?.enabledPlugins ?? {}
+      : {};
 
   // 唯讀檢查舊 GUI marketplace 註冊表，僅用於偵測重複並存或未接管提示（絕不修改 cache）
   const regPath = join(cliDir, "plugins", "installed_plugins.json");
   const loadedReg = readJsonSafe(regPath);
   const mktRows = loadedReg.exists && !loadedReg.error && Array.isArray(loadedReg.data?.plugins) ? loadedReg.data.plugins : [];
 
+  const resolveProjectConfigPathForEntry = (e) => {
+    const patch = (e.configPatches ?? []).find(
+      (p) => p && p.type === "json-array-add" && p.keyPath === "plugins.dirs" && typeof p.filePath === "string" && p.filePath.trim(),
+    );
+    if (patch) return patch.filePath;
+    if (projectConfigPath) return projectConfigPath;
+    return join(dirname(dirname(e.targetPath)), "config.json");
+  };
+
+  const isEntryInCurrentScope = (e) => {
+    if (e.scope !== "project") return true;
+    if (!projectRoot) return true;
+    if (e.targetPath && isPathInside(e.targetPath, projectRoot)) return true;
+    const patch = (e.configPatches ?? []).find(
+      (p) => p && p.type === "json-array-add" && p.keyPath === "plugins.dirs" && typeof p.filePath === "string",
+    );
+    if (patch && projectConfigPath && samePath(patch.filePath, projectConfigPath)) return true;
+    return false;
+  };
+
   for (const pluginName of MANAGED_PLUGINS) {
     const subject = `zcode:plugin:${pluginName}`;
-    const managed = entries.filter((e) => e.kind === "plugin" && e.name === pluginName);
-    const mktRow = mktRows.find((r) => r && r.name === pluginName);
-    const mktEnabled = Boolean(mktRow && (!mktRow.id || enabledPlugins[mktRow.id] !== false));
+    const managed = entries.filter((e) => e.kind === "plugin" && e.name === pluginName && isEntryInCurrentScope(e));
+    const matchingMktRows = mktRows.filter((r) => r && r.name === pluginName);
+    const activeMktRowsFor = (effEnabled) => matchingMktRows.filter((r) => !r.id || effEnabled[r.id] !== false);
 
     if (managed.length === 0) {
-      if (mktEnabled) {
+      const defaultEffectiveEnabled = projectConfigPath ? { ...enabledPlugins, ...defaultProjectEnabled } : enabledPlugins;
+      const activeMkt = activeMktRowsFor(defaultEffectiveEnabled);
+      if (activeMkt.length > 0) {
+        const ids = activeMkt.map((r) => r.id ?? r.name).join(", ");
         checks.push({
           severity: "WARN",
           subject,
-          message: `${pluginName} 目前仍由 GUI marketplace 管理（${mktRow.id}），尚未切換為 siltloop 接管態；建議執行 siltloop install --harness zcode --only ${pluginName} 接管`,
+          message: `${pluginName} 目前仍由 GUI marketplace 管理（${ids}），尚未切換為 siltloop 接管態；建議執行 siltloop install --harness zcode --only ${pluginName} 接管`,
         });
       } else {
         checks.push({
@@ -380,12 +450,14 @@ export function reconcileZcodePlugins({ cliDir, config = null, projectRoot = nul
     }
 
     for (const e of managed) {
+      const isProject = e.scope === "project";
+      const scopeFlag = isProject ? " --scope project" : "";
       const targetSubject = managed.length > 1 ? `${subject}:${e.scope ?? "user"}` : subject;
       if (!existsSync(e.targetPath)) {
         checks.push({
           severity: "FAIL",
           subject: targetSubject,
-          message: `siltloop 接管插件目錄缺失：${e.targetPath}（請執行 siltloop update --harness zcode --only ${pluginName}）`,
+          message: `siltloop 接管插件目錄缺失：${e.targetPath}（請執行 siltloop update --harness zcode${scopeFlag} --only ${pluginName}）`,
         });
         continue;
       }
@@ -412,21 +484,48 @@ export function reconcileZcodePlugins({ cliDir, config = null, projectRoot = nul
         continue;
       }
 
-      const isProject = e.scope === "project";
-      const cfgPath = isProject && projectConfigPath ? projectConfigPath : join(cliDir, "config.json");
-      const dirs = isProject ? projectDirs : userDirs;
-      const registered = dirs.some((d) => typeof d === "string" && samePath(d, e.targetPath));
+      let cfgPath = userConfigPath;
+      let dirs = userDirs;
+      let entryProjectEnabled = {};
+
+      if (isProject) {
+        cfgPath = resolveProjectConfigPathForEntry(e);
+        const cfgLoaded = loadProjectConfig(cfgPath);
+        if (cfgLoaded.exists && cfgLoaded.error) {
+          checks.push({
+            severity: "FAIL",
+            subject: targetSubject,
+            message: `專案級 ZCode 設定檔 JSON 損毀（${cfgPath}）：${cfgLoaded.error}`,
+          });
+          continue;
+        }
+        if (cfgLoaded.exists && (!cfgLoaded.data || typeof cfgLoaded.data !== "object" || Array.isArray(cfgLoaded.data))) {
+          checks.push({
+            severity: "FAIL",
+            subject: targetSubject,
+            message: `專案級 ZCode 設定檔頂層必須是 JSON 物件（${cfgPath}）`,
+          });
+          continue;
+        }
+        dirs = Array.isArray(cfgLoaded.data?.plugins?.dirs) ? cfgLoaded.data.plugins.dirs : [];
+        entryProjectEnabled = cfgLoaded.data?.plugins?.enabledPlugins ?? {};
+      }
+
+      const cfgDir = dirname(cfgPath);
+      const registered = dirs.some(
+        (d) => typeof d === "string" && d.trim() && samePath(isAbsolute(d.trim()) ? d.trim() : resolve(cfgDir, d.trim()), e.targetPath),
+      );
       if (!registered) {
         checks.push({
           severity: "FAIL",
           subject: targetSubject,
-          message: `siltloop 接管插件 ${pluginName} 未登記於 ${cfgPath} 的 plugins.dirs（請執行 siltloop update --harness zcode --only ${pluginName}）`,
+          message: `siltloop 接管插件 ${pluginName} 未登記於 ${cfgPath} 的 plugins.dirs（請執行 siltloop update --harness zcode${scopeFlag} --only ${pluginName}）`,
         });
         continue;
       }
 
       const inlineId = `${pluginName}@inline`;
-      const effectiveEnabled = isProject ? { ...enabledPlugins, ...projectEnabledPlugins } : enabledPlugins;
+      const effectiveEnabled = isProject ? { ...enabledPlugins, ...entryProjectEnabled } : enabledPlugins;
       if (effectiveEnabled[inlineId] === false) {
         checks.push({
           severity: "WARN",
@@ -437,11 +536,13 @@ export function reconcileZcodePlugins({ cliDir, config = null, projectRoot = nul
       }
 
       const ver = loadedManifest.data.version ? `@${loadedManifest.data.version}` : "";
-      if (mktEnabled) {
+      const activeMkt = activeMktRowsFor(effectiveEnabled);
+      if (activeMkt.length > 0) {
+        const ids = activeMkt.map((r) => r.id ?? r.name).join(", ");
         checks.push({
           severity: "WARN",
           subject: targetSubject,
-          message: `siltloop 已接管 ${pluginName}${ver}（${e.targetPath}），但 GUI marketplace 註冊表仍有啟用中的同名舊版（${mktRow.id}），可能造成重複觸發 hook；建議於 ZCode 停用或卸載舊市場版`,
+          message: `siltloop 已接管 ${pluginName}${ver}（${e.targetPath}），但 GUI marketplace 註冊表仍有啟用中的同名舊版（${ids}），可能造成重複觸發 hook；建議於 ZCode 停用或卸載舊市場版`,
         });
         continue;
       }

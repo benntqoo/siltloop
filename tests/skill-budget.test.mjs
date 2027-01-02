@@ -330,3 +330,51 @@ test("lint：按宿主的规格报字符数、多余的顶层键、会不会被�
   const json = JSON.parse(cli(["--json"]).stdout);
   assert.match(json.entries.find((e) => e.name === "long").lint.verdicts[0], /^dropped: description 1025/);
 });
+
+test("N8 S3/G1：collectSkills 扫描用户级与项目级 plugins.dirs（支持相对路径基准与 @inline 停用）", (t) => {
+  const base = tmp("skill-budget-plugins-dirs-");
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const home = join(base, "home");
+  const root = join(base, "repo");
+  const cli = join(home, ".zcode", "cli");
+  mkdirSync(join(root, ".git"), { recursive: true });
+
+  // 用户级相对路径插件（相对 ~/.zcode/cli）
+  const userPlug = join(home, ".zcode", "plugins", "u-inline");
+  write(join(userPlug, ".zcode-plugin", "plugin.json"), JSON.stringify({ name: "u-inline", version: "1.0.0" }));
+  write(join(userPlug, "skills", "u-sk", "SKILL.md"), skill("u-sk", "user inline skill"));
+
+  // 项目级相对路径插件（相对 <root>/.zcode）+ 一个在项目级被 @inline: false 停用的插件
+  const projPlug = join(root, ".zcode", "plugins", "p-inline");
+  write(join(projPlug, ".zcode-plugin", "plugin.json"), JSON.stringify({ name: "p-inline", version: "1.0.0" }));
+  write(join(projPlug, "skills", "p-sk", "SKILL.md"), skill("p-sk", "project inline skill"));
+
+  const projDisabledPlug = join(root, ".zcode", "plugins", "p-off");
+  write(join(projDisabledPlug, ".zcode-plugin", "plugin.json"), JSON.stringify({ name: "p-off", version: "1.0.0" }));
+  write(join(projDisabledPlug, "skills", "p-off-sk", "SKILL.md"), skill("p-off-sk", "disabled inline skill"));
+
+  write(
+    join(cli, "config.json"),
+    JSON.stringify({
+      plugins: {
+        dirs: ["../plugins/u-inline"],
+      },
+    }),
+  );
+  write(
+    join(root, ".zcode", "config.json"),
+    JSON.stringify({
+      plugins: {
+        dirs: ["./plugins/p-inline", "./plugins/p-off"],
+        enabledPlugins: { "p-off@inline": false },
+      },
+    }),
+  );
+
+  const r = collectSkills({ home, root, appDir: "", cliDir: cli });
+  const ids = r.entries.map((e) => `${e.group}:${e.plugin}:${e.name}`);
+  assert.ok(ids.includes("plugin:u-inline:u-sk"), "应按 cliDir 基准解析用户级相对 plugins.dirs");
+  assert.ok(ids.includes("plugin:p-inline:p-sk"), "应按 <root>/.zcode 基准解析项目级相对 plugins.dirs");
+  assert.ok(!ids.includes("plugin:p-off:p-off-sk"), "项目级 enabledPlugins 停用 @inline 时不得计入");
+  assert.equal(r.scriptSkillRoots, 2);
+});

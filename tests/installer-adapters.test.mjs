@@ -19,7 +19,13 @@ import { minimaxAdapter, translateSubagentToolsForMinimax } from "../src/adapter
 import { opencodeAdapter } from "../src/adapters/opencode.mjs";
 import { piAdapter } from "../src/adapters/pi.mjs";
 import { workbuddyAdapter } from "../src/adapters/workbuddy.mjs";
-import { checkZcodeMetadataBudget, reconcileZcodeMarketplace, reconcileZcodePlugins, zcodeAdapter } from "../src/adapters/zcode.mjs";
+import {
+  checkZcodeMetadataBudget,
+  reconcileZcodeMarketplace,
+  reconcileZcodePlugins,
+  rewriteZcodeCommandLocators,
+  zcodeAdapter,
+} from "../src/adapters/zcode.mjs";
 import { createDirLink, removeLinkOnly } from "../src/core/fs-ops.mjs";
 import { hashDirectory } from "../src/core/hash.mjs";
 import { detectRunningHost } from "../src/core/host-detect.mjs";
@@ -1097,6 +1103,201 @@ test("N8 zcodeAdapter 三插件接管態對帳（reconcileZcodePlugins）：未�
 
   // 5. 全程不動 plugins/cache/
   assert.equal(hashDirectory(cacheDir), cacheBefore);
+});
+
+test("N8 S1/S2/S5/G1/G4 回歸：命令定位式安全跳脫與 fail-fast、project scope 過濾與損毀偵測、多筆市場列與合併 enabledPlugins", () => {
+  // S1：含 $、`、"、'、$& 的路徑安全單引號跳脫，不觸發 Bash 雙引號展開；未命中時 fail-fast 拋錯
+  const trickyPath = join(tmpdir(), "dir with $HOME `id` \"dq\" 'sq' $&", "memory-loop");
+  const sampleMd =
+    'ML=$(node -e "const p=require(require(\'os\').homedir()+\'/.zcode/cli/plugins/installed_plugins.json\').plugins.find(x=>x.name===\'memory-loop\');if(!p)process.exit(1);process.stdout.write(p.installPath)")/hooks/lib/project.mjs\n';
+  const rewritten = rewriteZcodeCommandLocators(sampleMd, trickyPath, {
+    pluginName: "memory-loop",
+    rel: "commands/memory-add.md",
+  });
+  assert.doesNotMatch(rewritten, /installed_plugins\.json/);
+  assert.match(rewritten, /^ML=\$\(node -e '/, "外層必須為單引號以避免 Bash 雙引號內展開 $ 與反引號");
+  assert.ok(rewritten.includes("$HOME"), "保留字面 $HOME");
+  assert.ok(rewritten.includes("$&"), "JS replace 不可誤將 $& 展開為匹配原字串");
+  assert.ok(rewritten.includes("'\\''"), "單引號必須轉義為 '\\''");
+
+  // S1 fail-fast：若上游命令格式變動導致正則未命中、仍殘留 installed_plugins.json → 立即拋錯
+  assert.throws(
+    () =>
+      rewriteZcodeCommandLocators("custom installed_plugins.json lookup\n", trickyPath, {
+        pluginName: "memory-loop",
+        rel: "commands/memory-add.md",
+      }),
+    /殘留 installed_plugins\.json/,
+  );
+
+  // S2 + S5 + G1 + G4：project scope 對帳、跨專案隔離、projectRoot=null、損毀 JSON、多 scope 並存、多筆市場列
+  const scratch = tmp("inst-n8-s2s5-");
+  const cliDir = join(scratch, "cli");
+  const projA = join(scratch, "proj-a");
+  const projB = join(scratch, "proj-b");
+  mkdirSync(join(cliDir, "plugins"), { recursive: true });
+  mkdirSync(join(projA, ".zcode"), { recursive: true });
+  mkdirSync(join(projB, ".zcode"), { recursive: true });
+
+  const makePlug = (baseDir, name) => {
+    const dir = join(baseDir, ".zcode", "plugins", name);
+    cpSync(join(REPO_ROOT, "plugins", name), dir, { recursive: true });
+    return dir;
+  };
+  const mlUserDir = join(scratch, "user-plugins", "memory-loop");
+  cpSync(join(REPO_ROOT, "plugins", "memory-loop"), mlUserDir, { recursive: true });
+  const mlProjADir = makePlug(projA, "memory-loop");
+  const pgProjADir = makePlug(projA, "project-guardrails");
+  const sfProjADir = makePlug(projA, "skill-forge");
+  const mlProjBDir = makePlug(projB, "memory-loop");
+
+  const projACfg = join(projA, ".zcode", "config.json");
+  const projBCfg = join(projB, ".zcode", "config.json");
+  writeFileSync(
+    projACfg,
+    JSON.stringify({
+      plugins: {
+        dirs: [mlProjADir, pgProjADir, sfProjADir],
+        enabledPlugins: { "skill-forge@old-mkt": false },
+      },
+    }),
+  );
+  writeFileSync(projBCfg, JSON.stringify({ plugins: { dirs: [mlProjBDir] } }));
+
+  const projEntries = [
+    {
+      id: "zcode:project:plugin:memory-loop",
+      harness: "zcode",
+      scope: "project",
+      kind: "plugin",
+      name: "memory-loop",
+      targetPath: mlProjADir,
+      configPatches: [{ type: "json-array-add", filePath: projACfg, keyPath: "plugins.dirs", value: mlProjADir }],
+    },
+    {
+      id: "zcode:project:plugin:project-guardrails",
+      harness: "zcode",
+      scope: "project",
+      kind: "plugin",
+      name: "project-guardrails",
+      targetPath: pgProjADir,
+      configPatches: [{ type: "json-array-add", filePath: projACfg, keyPath: "plugins.dirs", value: pgProjADir }],
+    },
+    {
+      id: "zcode:project:plugin:skill-forge",
+      harness: "zcode",
+      scope: "project",
+      kind: "plugin",
+      name: "skill-forge",
+      targetPath: sfProjADir,
+      configPatches: [{ type: "json-array-add", filePath: projACfg, keyPath: "plugins.dirs", value: sfProjADir }],
+    },
+    // 其他專案的 project entry：在檢查 projA 時必須被過濾，不可誤報
+    {
+      id: "zcode:project:plugin:memory-loop#projB",
+      harness: "zcode",
+      scope: "project",
+      kind: "plugin",
+      name: "memory-loop",
+      targetPath: mlProjBDir,
+      configPatches: [{ type: "json-array-add", filePath: projBCfg, keyPath: "plugins.dirs", value: mlProjBDir }],
+    },
+  ];
+
+  // S5：installed_plugins.json 含同名多筆（首筆停用、次筆啟用）→ 不可漏報次筆衝突；
+  // skill-forge 舊市場在 projA 的 enabledPlugins 被停用 → projA 應 PASS
+  writeFileSync(
+    join(cliDir, "plugins", "installed_plugins.json"),
+    JSON.stringify({
+      plugins: [
+        { id: "project-guardrails@disabled-old", name: "project-guardrails", version: "1.0.0", installPath: join(scratch, "old1") },
+        { id: "project-guardrails@active-old", name: "project-guardrails", version: "1.1.0", installPath: join(scratch, "old2") },
+        { id: "skill-forge@old-mkt", name: "skill-forge", version: "1.2.0", installPath: join(scratch, "old3") },
+      ],
+    }),
+  );
+
+  const rProjA = reconcileZcodePlugins({
+    cliDir,
+    config: { plugins: { enabledPlugins: { "project-guardrails@disabled-old": false } } },
+    projectRoot: projA,
+    entries: projEntries,
+  });
+  assert.equal(rProjA.filter((c) => c.subject.startsWith("zcode:plugin:memory-loop")).length, 1, "S2：應過濾 projB 的 entry");
+  assert.ok(rProjA.some((c) => c.subject === "zcode:plugin:memory-loop" && c.severity === "PASS"));
+  assert.ok(
+    rProjA.some(
+      (c) =>
+        c.subject === "zcode:plugin:project-guardrails" &&
+        c.severity === "WARN" &&
+        c.message.includes("project-guardrails@active-old"),
+    ),
+    "S5：首筆停用、次筆啟用時仍須檢出並存衝突",
+  );
+  assert.ok(
+    rProjA.some((c) => c.subject === "zcode:plugin:skill-forge" && c.severity === "PASS"),
+    "S5：project scope 合併 projectEnabledPlugins 後，已停用的舊市場版不得誤報衝突",
+  );
+
+  // S2：projectRoot=null 時仍依 entry.configPatches.filePath 讀取對應專案設定檔，不誤落回 user config.json
+  const rNoProjRoot = reconcileZcodePlugins({
+    cliDir,
+    config: {},
+    projectRoot: null,
+    entries: [projEntries[0]],
+  });
+  assert.ok(
+    rNoProjRoot.some((c) => c.subject === "zcode:plugin:memory-loop" && c.severity === "PASS"),
+    "S2：projectRoot=null 時應依 configPatches.filePath 正確對帳",
+  );
+
+  // G1：user + project 多 scope 並存時，subject 應分別帶 :user 與 :project
+  const rMultiScope = reconcileZcodePlugins({
+    cliDir,
+    config: { plugins: { dirs: [mlUserDir] } },
+    projectRoot: projA,
+    entries: [
+      { id: "zcode:user:plugin:memory-loop", harness: "zcode", scope: "user", kind: "plugin", name: "memory-loop", targetPath: mlUserDir },
+      projEntries[0],
+    ],
+  });
+  assert.ok(rMultiScope.some((c) => c.subject === "zcode:plugin:memory-loop:user" && c.severity === "PASS"));
+  assert.ok(rMultiScope.some((c) => c.subject === "zcode:plugin:memory-loop:project" && c.severity === "PASS"));
+
+  // G4：project scope 缺 plugins.dirs 時，修復提示必須帶 --scope project
+  writeFileSync(projACfg, JSON.stringify({ plugins: { dirs: [] } }));
+  const rMissingDir = reconcileZcodePlugins({
+    cliDir,
+    config: {},
+    projectRoot: projA,
+    entries: [projEntries[0]],
+  });
+  assert.ok(
+    rMissingDir.some(
+      (c) =>
+        c.subject === "zcode:plugin:memory-loop" &&
+        c.severity === "FAIL" &&
+        c.message.includes("--scope project"),
+    ),
+  );
+
+  // S2：專案級 .zcode/config.json JSON 損毀 → 直接回報 FAIL 指出 JSON 損毀，不可誤報未登記
+  writeFileSync(projACfg, "{ broken json");
+  const rCorrupt = reconcileZcodePlugins({
+    cliDir,
+    config: {},
+    projectRoot: projA,
+    entries: [projEntries[0]],
+  });
+  assert.ok(
+    rCorrupt.some(
+      (c) =>
+        c.subject === "zcode:plugin:memory-loop" &&
+        c.severity === "FAIL" &&
+        c.message.includes("JSON 損毀") &&
+        c.message.includes(projACfg),
+    ),
+  );
 });
 
 test("M4 minimaxAdapter.plan：全組件（3 插件＋2 技能＋4 子代理）Local Plugin V1 契約驗證", () => {

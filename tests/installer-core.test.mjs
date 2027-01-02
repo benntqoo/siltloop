@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { mergeJsonConfigSafe } from "../src/core/config-merge.mjs";
 import {
@@ -28,7 +28,7 @@ import {
   upsertEntry,
   writeLockfile,
 } from "../src/core/lockfile.mjs";
-import { planSkillAction, resolveSkillMode, resolveSkillTargetDir } from "../src/core/planner.mjs";
+import { executeActions, executeUninstall, planSkillAction, resolveSkillMode, resolveSkillTargetDir } from "../src/core/planner.mjs";
 
 const MADE = [];
 const LINKS = [];
@@ -459,4 +459,85 @@ test("M1 lockfile 共享目標參考計數 ＋ planner 依 capabilities 驅動�
   // 不支援 projectSkillsDir 時回 null
   const noProjCaps = { projectSkillsDir: null, userSkillsDir: "~/.agents/skills", defaultSkillMode: "junction" };
   assert.equal(resolveSkillTargetDir({ capabilities: noProjCaps, scope: "project", projectRoot: proj }), null);
+});
+
+test("N8 S4/G1/G3 configPatches 生命週期：更新回退舊項目（遵守參考計數）、損毀 config.json 阻斷預檢與卸載、路徑正規化比對", () => {
+  const d = tmp("inst-n8-configpatches-");
+  const lockPath = join(d, "install-lock.json");
+  const cfgA = join(d, "cfg-a", "config.json");
+  const cfgB = join(d, "cfg-b", "config.json");
+  const targetA = join(d, "plugins", "p1");
+  const targetB = join(d, "plugins", "p2");
+
+  const makeCopyAction = (name, targetPath, cfgFile, patchValue = targetPath) => ({
+    harness: "zcode",
+    scope: "user",
+    kind: "plugin",
+    name,
+    version: "1.0.0",
+    mode: "copy",
+    targetPath,
+    sourceSha256: `src-${name}`,
+    renderedSha256: hashFileMap({ "a.txt": `${name}\n` }),
+    files: { "a.txt": `${name}\n` },
+    configPatches: [{ type: "json-array-add", filePath: cfgFile, keyPath: "plugins.dirs", value: patchValue }],
+    degraded: [],
+  });
+
+  // 1. G1：config.json 損毀時，executeActions 預檢階段直接拋錯，不落盤目標檔也不寫鎖檔
+  mkdirSync(dirname(cfgA), { recursive: true });
+  writeFileSync(cfgA, "{ broken");
+  assert.throws(
+    () => executeActions([makeCopyAction("p1", targetA, cfgA)], { lockPath, sourceRepo: d }),
+    /JSON|解析|Unexpected|Expected/,
+  );
+  assert.equal(existsSync(targetA), false, "預檢失敗不得寫入目標目錄");
+  assert.equal(existsSync(lockPath), false, "預檢失敗不得寫入鎖檔");
+
+  // 2. 正常安裝 p1 與 p2（兩者共享同一條 plugins.dirs 值，測試參考計數）
+  writeFileSync(cfgA, JSON.stringify({ plugins: { dirs: [] }, keepMe: true }));
+  executeActions([makeCopyAction("p1", targetA, cfgA, targetA), makeCopyAction("p2", targetB, cfgA, targetA)], {
+    lockPath,
+    sourceRepo: d,
+  });
+  assert.deepEqual(JSON.parse(readFileSync(cfgA, "utf-8")).plugins.dirs, [targetA]);
+
+  // 3. G1：卸載 p2 時因 p1 仍引用同一 patch（stillReferenced === true），cfgA 必須保留 targetA
+  executeUninstall({ lockPath, harness: "zcode", only: ["p2"] });
+  assert.deepEqual(JSON.parse(readFileSync(cfgA, "utf-8")).plugins.dirs, [targetA]);
+
+  // 4. G3：updateOnly 在 Windows 路徑大小寫差異下應視為 patchesMatch（unchanged）
+  if (process.platform === "win32") {
+    const toggledCaseTarget =
+      targetA[0] === targetA[0].toUpperCase()
+        ? targetA[0].toLowerCase() + targetA.slice(1)
+        : targetA[0].toUpperCase() + targetA.slice(1);
+    const resCase = executeActions([makeCopyAction("p1", targetA, cfgA, toggledCaseTarget)], {
+      lockPath,
+      sourceRepo: d,
+      updateOnly: true,
+    });
+    assert.equal(resCase.results[0].status, "unchanged");
+  }
+
+  // 5. S4：更新 p1 將 configPatch 改指向 cfgB，必須自動回退 cfgA 中的舊項目（不留孤兒）
+  mkdirSync(dirname(cfgB), { recursive: true });
+  writeFileSync(cfgB, JSON.stringify({ plugins: { dirs: [] } }));
+  const resMove = executeActions([makeCopyAction("p1", targetA, cfgB, targetA)], {
+    lockPath,
+    sourceRepo: d,
+    updateOnly: true,
+  });
+  assert.equal(resMove.results[0].status, "updated");
+  assert.deepEqual(JSON.parse(readFileSync(cfgA, "utf-8")).plugins.dirs, [], "S4：舊設定檔的失效項目必須回退清理");
+  assert.deepEqual(JSON.parse(readFileSync(cfgB, "utf-8")).plugins.dirs, [targetA], "新設定檔必須寫入新項目");
+
+  // 6. S4：卸載當下 cfgB JSON 損毀 → 必須拋錯阻斷，且不可靜默從鎖檔移除 p1
+  writeFileSync(cfgB, "{ corrupted");
+  assert.throws(() => executeUninstall({ lockPath, harness: "zcode", only: ["p1"] }), /無法解析設定檔 JSON/);
+  const lockAfterFailedUninstall = JSON.parse(readFileSync(lockPath, "utf-8"));
+  assert.ok(
+    lockAfterFailedUninstall.entries.some((e) => e.name === "p1"),
+    "S4：config.json 損毀導致回退失敗時，不可靜默移除鎖檔條目",
+  );
 });
