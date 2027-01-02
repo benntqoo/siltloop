@@ -255,6 +255,15 @@ export function collectSkills({ home = homedir(), root = process.cwd(), appDir =
   }
 
   let scriptSkillRoots = 0;
+  for (const rawDir of config?.plugins?.dirs ?? []) {
+    if (typeof rawDir !== "string" || !rawDir.trim()) continue;
+    const resolvedDir = resolve(rawDir);
+    const manifest = readJson(join(resolvedDir, ".zcode-plugin", "plugin.json"));
+    const name = manifest?.name;
+    if (!name || enabledPlugins[`${name}@inline`] === false) continue;
+    seenPlugins.add(name);
+    if (addPlugin("plugin", resolvedDir, name)) scriptSkillRoots += 1;
+  }
   for (const row of readJson(join(cli, "plugins", "installed_plugins.json"))?.plugins ?? []) {
     if (!row?.installPath || enabledPlugins[row.id] === false) continue;
     seenPlugins.add(row.name);

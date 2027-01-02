@@ -19,7 +19,7 @@ import { minimaxAdapter, translateSubagentToolsForMinimax } from "../src/adapter
 import { opencodeAdapter } from "../src/adapters/opencode.mjs";
 import { piAdapter } from "../src/adapters/pi.mjs";
 import { workbuddyAdapter } from "../src/adapters/workbuddy.mjs";
-import { checkZcodeMetadataBudget, reconcileZcodeMarketplace, zcodeAdapter } from "../src/adapters/zcode.mjs";
+import { checkZcodeMetadataBudget, reconcileZcodeMarketplace, reconcileZcodePlugins, zcodeAdapter } from "../src/adapters/zcode.mjs";
 import { createDirLink, removeLinkOnly } from "../src/core/fs-ops.mjs";
 import { hashDirectory } from "../src/core/hash.mjs";
 import { detectRunningHost } from "../src/core/host-detect.mjs";
@@ -728,7 +728,7 @@ test("M3 zcodeAdapter detect & plan：skills 共享 .agents/skills、subagents �
   assert.equal(zcHost.running, true);
   assert.deepEqual(zcHost.matchedProcesses, ["ZCode.exe"]);
 
-  // 2. plan（project scope）：2 skills（.agents/skills，預設 junction）+ 4 subagents（.zcode/agents/*.md，file copy）
+  // 2. plan（project scope）：3 plugins（.zcode/plugins/* + .zcode/config.json plugins.dirs）+ 2 skills（.agents/skills，預設 junction）+ 4 subagents（.zcode/agents/*.md，file copy）
   const projActions = zcodeAdapter.plan({
     repoRoot: REPO_ROOT,
     scope: "project",
@@ -736,11 +736,49 @@ test("M3 zcodeAdapter detect & plan：skills 共享 .agents/skills、subagents �
     homeDir: fakeHome,
     projectRoot: fakeProj,
   });
-  assert.equal(projActions.length, 6);
+  assert.equal(projActions.length, 9);
+  const plugins = projActions.filter((a) => a.kind === "plugin");
   const skills = projActions.filter((a) => a.kind === "skill");
   const subagents = projActions.filter((a) => a.kind === "subagent");
+  assert.equal(plugins.length, 3);
   assert.equal(skills.length, 2);
   assert.equal(subagents.length, 4);
+  for (const pl of plugins) {
+    assert.equal(pl.mode, "copy");
+    assert.equal(pl.targetPath, join(fakeProj, ".zcode", "plugins", pl.name));
+    assert.ok(pl.files[".zcode-plugin/plugin.json"], `${pl.name} 缺少 .zcode-plugin/plugin.json`);
+    assert.ok(pl.files["hooks/hooks.json"], `${pl.name} 缺少 hooks/hooks.json`);
+    assert.equal(pl.configPatches.length, 1);
+    assert.deepEqual(pl.configPatches[0], {
+      type: "json-array-add",
+      filePath: join(fakeProj, ".zcode", "config.json"),
+      keyPath: "plugins.dirs",
+      value: pl.targetPath,
+    });
+  }
+  const mlProj = plugins.find((p) => p.name === "memory-loop");
+  assert.doesNotMatch(mlProj.files["commands/memory-add.md"], /installed_plugins\.json/, "接管態命令不可依賴 installed_plugins.json");
+  assert.doesNotMatch(mlProj.files["commands/memory-loop.md"], /installed_plugins\.json/, "接管態命令不可依賴 installed_plugins.json");
+  const sfProj = plugins.find((p) => p.name === "skill-forge");
+  assert.doesNotMatch(sfProj.files["commands/skill-audit.md"], /installed_plugins\.json/, "接管態命令不可依賴 installed_plugins.json");
+
+  // 2b. plan（user scope）：3 plugins 指向 ~/.zcode/plugins/* 並登記於 ~/.zcode/cli/config.json plugins.dirs
+  const userPlugins = zcodeAdapter
+    .plan({
+      repoRoot: REPO_ROOT,
+      scope: "user",
+      only: ["memory-loop", "project-guardrails", "skill-forge"],
+      homeDir: fakeHome,
+      projectRoot: fakeProj,
+    })
+    .filter((a) => a.kind === "plugin");
+  assert.equal(userPlugins.length, 3);
+  for (const pl of userPlugins) {
+    assert.equal(pl.targetPath, join(fakeHome, ".zcode", "plugins", pl.name));
+    assert.equal(pl.configPatches[0].filePath, join(fakeHome, ".zcode", "cli", "config.json"));
+    assert.equal(pl.configPatches[0].keyPath, "plugins.dirs");
+    assert.equal(pl.configPatches[0].value, pl.targetPath);
+  }
   for (const sk of skills) {
     assert.equal(sk.mode, "junction");
     assert.equal(sk.targetPath, join(fakeProj, ".agents", "skills", sk.name));
@@ -989,6 +1027,76 @@ test("M3 zcodeAdapter GUI marketplace 對帳（不碰 cache）：缺註冊表、
 
   // 4. 全程絕對未碰 plugins/cache/
   assert.equal(hashDirectory(cacheDir), cacheBefore, "GUI marketplace 對帳絕不可修改 plugins/cache/");
+});
+
+test("N8 zcodeAdapter 三插件接管態對帳（reconcileZcodePlugins）：未接管 WARN、接管全綠 PASS、缺 plugins.dirs FAIL、停用 WARN、舊市場並存 WARN", () => {
+  const scratch = tmp("inst-n8-zcode-takeover-");
+  const cliDir = join(scratch, "cli");
+  const cacheDir = join(cliDir, "plugins", "cache");
+  mkdirSync(cacheDir, { recursive: true });
+  writeFileSync(join(cacheDir, "sentinel.txt"), "immutable\n");
+  const cacheBefore = hashDirectory(cacheDir);
+
+  // 1. 未接管且無舊市場 → 3 個 WARN（提示 siltloop install）
+  const rEmpty = reconcileZcodePlugins({ cliDir, config: {}, entries: [] });
+  for (const p of ["memory-loop", "project-guardrails", "skill-forge"]) {
+    assert.ok(
+      rEmpty.some((c) => c.subject === `zcode:plugin:${p}` && c.severity === "WARN" && c.message.includes("尚未由 siltloop 接管")),
+    );
+  }
+
+  // 2. 建立三個接管安裝目錄
+  const instDirs = {};
+  const entries = [];
+  for (const p of ["memory-loop", "project-guardrails", "skill-forge"]) {
+    const dir = join(scratch, "plugins", p);
+    cpSync(join(REPO_ROOT, "plugins", p), dir, { recursive: true });
+    instDirs[p] = dir;
+    entries.push({ id: `zcode:user:plugin:${p}`, harness: "zcode", scope: "user", kind: "plugin", name: p, targetPath: dir });
+  }
+
+  // 3. 全部登記於 plugins.dirs 且無舊市場衝突 → 3 個 PASS
+  const rPass = reconcileZcodePlugins({
+    cliDir,
+    config: { plugins: { dirs: Object.values(instDirs) } },
+    entries,
+  });
+  for (const p of ["memory-loop", "project-guardrails", "skill-forge"]) {
+    assert.ok(
+      rPass.some((c) => c.subject === `zcode:plugin:${p}` && c.severity === "PASS" && c.message.includes("接管態一致")),
+      `${p} 應回報接管態一致 PASS`,
+    );
+  }
+
+  // 4. memory-loop 缺少 plugins.dirs 登記 → FAIL；project-guardrails 被停用 → WARN；skill-forge 與舊市場並存 → WARN
+  writeFileSync(
+    join(cliDir, "plugins", "installed_plugins.json"),
+    JSON.stringify({
+      plugins: [{ id: "skill-forge@zcode-plugin", name: "skill-forge", version: "1.2.2", installPath: join(scratch, "old-sf") }],
+    }),
+  );
+  const rMixed = reconcileZcodePlugins({
+    cliDir,
+    config: {
+      plugins: {
+        dirs: [instDirs["project-guardrails"], instDirs["skill-forge"]],
+        enabledPlugins: { "project-guardrails@inline": false },
+      },
+    },
+    entries,
+  });
+  assert.ok(
+    rMixed.some((c) => c.subject === "zcode:plugin:memory-loop" && c.severity === "FAIL" && c.message.includes("plugins.dirs")),
+  );
+  assert.ok(
+    rMixed.some((c) => c.subject === "zcode:plugin:project-guardrails" && c.severity === "WARN" && c.message.includes("停用")),
+  );
+  assert.ok(
+    rMixed.some((c) => c.subject === "zcode:plugin:skill-forge" && c.severity === "WARN" && c.message.includes("同名舊版")),
+  );
+
+  // 5. 全程不動 plugins/cache/
+  assert.equal(hashDirectory(cacheDir), cacheBefore);
 });
 
 test("M4 minimaxAdapter.plan：全組件（3 插件＋2 技能＋4 子代理）Local Plugin V1 契約驗證", () => {

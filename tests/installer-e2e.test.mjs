@@ -1037,7 +1037,7 @@ test("M2 多 Harness 專案級共享安裝（antigravity+codex+opencode+gemini-c
   assert.equal(existsSync(wbDoc), false);
 });
 
-test("M3 ZCode 全鏈沙箱：skills 共享 .agents/skills、subagents 保留 model/thoughtLevel、竄改修復、metadataBudget＋marketplace 對帳不碰 cache、owned-only 卸載", () => {
+test("M3/N8 ZCode 全鏈沙箱：三插件接管（plugins.dirs）、skills 共享 .agents/skills、subagents 保留 model/thoughtLevel、竄改修復、metadataBudget＋接管態對帳不碰 cache、owned-only 卸載", () => {
   const fakeRepo = makeTempRepoCopy();
   const scratch = tmp("inst-e2e-m3-zcode-");
   const fakeHome = join(scratch, "home");
@@ -1051,26 +1051,19 @@ test("M3 ZCode 全鏈沙箱：skills 共享 .agents/skills、subagents 保留 mo
   mkdirSync(join(fakeProj, ".git"), { recursive: true });
   writeFileSync(join(zcodeCacheDir, "keep-cache.txt"), "cache-immutable\n");
 
-  // 建立合法 ZCode config.json（正數 metadataBudget）與 GUI marketplace 註冊表（逐位元組對齊 fakeRepo）
+  // 建立合法 ZCode config.json（正數 metadataBudget）；不建立任何 GUI marketplace 註冊表（驗證零依賴）
   const fakeAppDir = join(scratch, "zcode-app");
   mkdirSync(fakeAppDir, { recursive: true });
   writeFileSync(join(zcodeCliDir, "config.json"), JSON.stringify({ skills: { metadataBudget: 20000 } }, null, 2));
-  const instBase = join(scratch, "gui-installed");
-  for (const p of ["memory-loop", "project-guardrails", "skill-forge"]) {
-    cpSync(join(fakeRepo, "plugins", p), join(instBase, p), { recursive: true });
-  }
+  // 預先放一個使用者自訂的專案 plugins.dirs 項目與其他欄位，驗證四道閘合併與卸載皆不動它
+  const userCustomPluginDir = join(scratch, "my-custom-plugin");
+  mkdirSync(join(fakeProj, ".zcode"), { recursive: true });
   writeFileSync(
-    join(zcodeCliDir, "plugins", "installed_plugins.json"),
-    JSON.stringify({
-      plugins: [
-        { id: "memory-loop@local", name: "memory-loop", version: "1.2.0", installPath: join(instBase, "memory-loop") },
-        { id: "project-guardrails@local", name: "project-guardrails", version: "1.1.15", installPath: join(instBase, "project-guardrails") },
-        { id: "skill-forge@local", name: "skill-forge", version: "1.2.3", installPath: join(instBase, "skill-forge") },
-      ],
-    }),
+    join(fakeProj, ".zcode", "config.json"),
+    JSON.stringify({ plugins: { dirs: [userCustomPluginDir] }, customFlag: true }, null, 2),
   );
 
-  // 1. 專案級同時安裝 antigravity + zcode：共享 .agents/skills/*，zcode 另裝 4 個 .zcode/agents/*.md
+  // 1. 專案級同時安裝 antigravity + zcode：共享 .agents/skills/*，zcode 接管 3 插件 + 4 個 .zcode/agents/*.md
   const inst = runCliInCopy(
     ["install", "--harness", "antigravity,zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
     fakeRepo,
@@ -1082,12 +1075,27 @@ test("M3 ZCode 全鏈沙箱：skills 共享 .agents/skills、subagents 保留 mo
   assert.equal(isLink(sharedCross), true);
   assert.equal(isLink(sharedDoc), true);
 
+  // 驗證三插件落盤與 .zcode/config.json plugins.dirs 登記（且保留原有 customFlag 與自訂插件路徑）
+  const projCfgAfterInstall = JSON.parse(readFileSync(join(fakeProj, ".zcode", "config.json"), "utf-8"));
+  assert.equal(projCfgAfterInstall.customFlag, true);
+  assert.ok(projCfgAfterInstall.plugins.dirs.includes(userCustomPluginDir));
+  for (const p of ["memory-loop", "project-guardrails", "skill-forge"]) {
+    const pDir = join(fakeProj, ".zcode", "plugins", p);
+    assert.equal(existsSync(join(pDir, ".zcode-plugin", "plugin.json")), true);
+    assert.equal(existsSync(join(pDir, "hooks", "hooks.json")), true);
+    assert.ok(projCfgAfterInstall.plugins.dirs.includes(pDir), `plugins.dirs 應包含 ${pDir}`);
+  }
+  assert.doesNotMatch(
+    readFileSync(join(fakeProj, ".zcode", "plugins", "memory-loop", "commands", "memory-add.md"), "utf-8"),
+    /installed_plugins\.json/,
+  );
+
   const implPath = join(fakeProj, ".zcode", "agents", "implementer.md");
   const customAgentPath = join(fakeProj, ".zcode", "agents", "my-custom.md");
   assert.equal(existsSync(implPath), true);
   writeFileSync(customAgentPath, "---\nname: my-custom\ndescription: user agent\n---\ncustom\n");
 
-  // 2. doctor 針對 zcode 全綠（D3 + D5 metadataBudget PASS + marketplace 3 插件全 PASS + subagents PASS）
+  // 2. doctor 針對 zcode 全綠（D3 + D5 metadataBudget PASS + 接管態 3 插件全 PASS + subagents PASS）
   const docInit = runCliInCopy(
     ["doctor", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--app-dir", fakeAppDir, "--lock", lockPath],
     fakeRepo,
@@ -1097,10 +1105,37 @@ test("M3 ZCode 全鏈沙箱：skills 共享 .agents/skills、subagents 保留 mo
   assert.ok(docInit.payload.checks.some((c) => c.code === "D5" && c.subject === "zcode:metadataBudget" && c.severity === "PASS"));
   for (const p of ["memory-loop", "project-guardrails", "skill-forge"]) {
     assert.ok(
-      docInit.payload.checks.some((c) => c.code === "D5" && c.subject === `zcode:marketplace:${p}` && c.severity === "PASS"),
-      `marketplace ${p} 應為 PASS`,
+      docInit.payload.checks.some((c) => c.code === "D5" && c.subject === `zcode:plugin:${p}` && c.severity === "PASS"),
+      `接管態插件 ${p} 應為 PASS`,
     );
   }
+
+  // 2b. 手動從 plugins.dirs 移掉 memory-loop → diff 報 install-drifted、doctor FAIL、update 自動修復 plugins.dirs
+  const projCfgStripped = structuredClone(projCfgAfterInstall);
+  projCfgStripped.plugins.dirs = projCfgStripped.plugins.dirs.filter((d) => !d.endsWith("memory-loop"));
+  writeFileSync(join(fakeProj, ".zcode", "config.json"), JSON.stringify(projCfgStripped, null, 2));
+  const diffDirDrift = runCliInCopy(
+    ["diff", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(diffDirDrift.payload.diffs.find((d) => d.id === "zcode:project:plugin:memory-loop").state, "install-drifted");
+  const docDirDrift = runCliInCopy(
+    ["doctor", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--app-dir", fakeAppDir, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(docDirDrift.exitCode, 1);
+  assert.ok(docDirDrift.payload.checks.some((c) => c.code === "D5" && c.subject === "zcode:plugin:memory-loop" && c.severity === "FAIL"));
+  const updDirRepair = runCliInCopy(
+    ["update", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
+    fakeRepo,
+  );
+  assert.equal(updDirRepair.exitCode, 0);
+  assert.equal(updDirRepair.payload.results.find((r) => r.id === "zcode:project:plugin:memory-loop").status, "updated");
+  assert.equal(
+    runCliInCopy(["doctor", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--app-dir", fakeAppDir, "--lock", lockPath], fakeRepo)
+      .exitCode,
+    0,
+  );
 
   // 3. 模擬 ZCode 設定頁在 implementer.md 加入本機 model / thoughtLevel → diff in-sync、update unchanged、doctor PASS 且列出保留設定
   const origImpl = readFileSync(implPath, "utf-8");
@@ -1166,7 +1201,7 @@ test("M3 ZCode 全鏈沙箱：skills 共享 .agents/skills、subagents 保留 mo
   assert.equal(docShadow.exitCode, 0);
   assert.ok(docShadow.payload.checks.some((c) => c.code === "D7" && c.severity === "WARN" && c.message.includes("遮蔽")));
 
-  // 6. 卸載 zcode：共享 .agents/skills/* 因 antigravity 引用而保留；4 個 subagent 移除；使用者自訂代理與 plugins/cache 完好
+  // 6. 卸載 zcode：共享 .agents/skills/* 因 antigravity 引用而保留；3 插件與 4 個 subagent 移除；plugins.dirs 僅移走 siltloop 項目並保留自訂項；plugins/cache 完好
   const unZc = runCliInCopy(
     ["uninstall", "--harness", "zcode", "--scope", "project", "--root", fakeProj, "--home", fakeHome, "--lock", lockPath],
     fakeRepo,
@@ -1176,6 +1211,12 @@ test("M3 ZCode 全鏈沙箱：skills 共享 .agents/skills、subagents 保留 mo
   assert.equal(isLink(sharedDoc), true);
   assert.equal(existsSync(implPath), false);
   assert.equal(existsSync(customAgentPath), true, "owned-only 卸載不可刪除使用者自訂代理");
+  for (const p of ["memory-loop", "project-guardrails", "skill-forge"]) {
+    assert.equal(existsSync(join(fakeProj, ".zcode", "plugins", p)), false, `卸載後應移除 ${p}`);
+  }
+  const projCfgAfterUninstall = JSON.parse(readFileSync(join(fakeProj, ".zcode", "config.json"), "utf-8"));
+  assert.equal(projCfgAfterUninstall.customFlag, true, "卸載不得改動其他 config 鍵");
+  assert.deepEqual(projCfgAfterUninstall.plugins.dirs, [userCustomPluginDir], "卸載只移除 siltloop 登記的 plugins.dirs 項目");
   assert.equal(readFileSync(join(zcodeCacheDir, "keep-cache.txt"), "utf-8"), "cache-immutable\n", "全程絕不可動 plugins/cache/");
 });
 

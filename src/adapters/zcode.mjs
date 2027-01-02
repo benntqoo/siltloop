@@ -1,4 +1,4 @@
-// src/adapters/zcode.mjs — ZCode Adapter（M3：skills/subagents 同步、metadataBudget 檢查、GUI marketplace 對帳不碰 cache、capabilities 全欄）。
+// src/adapters/zcode.mjs — ZCode Adapter（N8 接管三插件安裝 via plugins.dirs、skills/subagents 同步、metadataBudget 檢查、接管態 doctor 對帳、不碰 GUI marketplace cache）。
 // 依據 docs/spec/adapter-skills-spec.md §2 & §3.2、docs/research/subagent-hook-support.md §1/§2/§4.3。
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -6,13 +6,22 @@ import { dirname, join, resolve } from "node:path";
 import { collectSkills, DEFAULT_BUDGET } from "../../plugins/skill-forge/scripts/skill-budget.mjs";
 import { compareAgentDefinition, mergeLocalAgentSettings, portableAgent } from "../core/agent-def.mjs";
 import { inspectConfigRoot, isLink } from "../core/fs-ops.mjs";
-import { hashFileMap, walkRelativeFiles } from "../core/hash.mjs";
+import { hashDirectory, hashFileMap, walkRelativeFiles } from "../core/hash.mjs";
 import { planSkillAction, resolveSkillTargetDir } from "../core/planner.mjs";
 import { STANDARD_SKILLS } from "./skills-adapter.mjs";
 
 const SUBAGENT_NAMES = ["implementer", "researcher", "spec-reviewer", "standards-reviewer"];
-const MARKETPLACE_PLUGINS = ["memory-loop", "project-guardrails", "skill-forge"];
+const MANAGED_PLUGINS = ["memory-loop", "project-guardrails", "skill-forge"];
+const MARKETPLACE_PLUGINS = MANAGED_PLUGINS;
 const BUDGET_WARN_RATIO = 0.85;
+
+const ZCODE_ML_LOCATOR_RE =
+  /ML=\$\(node -e "[^"]*installed_plugins\.json[^"]*"\)\/hooks\/lib\/project\.mjs/g;
+const ZCODE_SF_LOCATOR_RE =
+  /SF=\$\(node -e "[^"]*installed_plugins\.json[^"]*"\)/g;
+
+const samePath = (a, b) =>
+  process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
 
 function readJsonSafe(filePath) {
   if (!existsSync(filePath)) return { exists: false, data: null, error: null };
@@ -300,11 +309,159 @@ export function reconcileZcodeMarketplace({ cliDir, config = null, repoRoot = nu
   return checks;
 }
 
+/**
+ * 將插件 commands/*.md 內的 installed_plugins.json 動態定位式改寫為指向 siltloop 接管安裝根，
+ * 讓 /memory-add、/memory-loop、/skill-audit 完全不依賴 GUI marketplace 註冊表。
+ */
+function buildZcodePluginFiles(repoRoot, pluginName, targetPath) {
+  const srcRoot = join(repoRoot, "plugins", pluginName);
+  const manifest = JSON.parse(readFileSync(join(srcRoot, ".zcode-plugin", "plugin.json"), "utf-8"));
+  const posixTarget = resolve(targetPath).replace(/\\/g, "/").replace(/'/g, "\\'");
+  const mlLocator = `ML=$(node -e "process.stdout.write(require('path').join('${posixTarget}','hooks','lib','project.mjs'))")`;
+  const sfLocator = `SF=$(node -e "process.stdout.write('${posixTarget}')")`;
+
+  const files = {};
+  for (const rel of walkRelativeFiles(srcRoot)) {
+    const abs = join(srcRoot, ...rel.split("/"));
+    if (rel.startsWith("commands/") && rel.endsWith(".md")) {
+      const raw = readFileSync(abs, "utf-8");
+      files[rel] = raw.replace(ZCODE_ML_LOCATOR_RE, mlLocator).replace(ZCODE_SF_LOCATOR_RE, sfLocator);
+    } else {
+      files[rel] = readFileSync(abs);
+    }
+  }
+  return {
+    version: String(manifest.version ?? "1.0.0"),
+    files,
+    sourceDir: srcRoot,
+  };
+}
+
+/**
+ * N8 接管態對帳：檢查三插件（memory-loop / project-guardrails / skill-forge）是否已由 siltloop 接管安裝、
+ * 清單與 hooks/hooks.json 合法、已登記於對應 config.json 的 plugins.dirs、未在 enabledPlugins 停用，
+ * 並偵測是否與舊 GUI marketplace 啟用版本並存（不碰 plugins/cache/）。
+ */
+export function reconcileZcodePlugins({ cliDir, config = null, projectRoot = null, entries = [] }) {
+  const checks = [];
+  const enabledPlugins = config?.plugins?.enabledPlugins ?? {};
+  const userDirs = Array.isArray(config?.plugins?.dirs) ? config.plugins.dirs : [];
+  const projectConfigPath = projectRoot ? join(projectRoot, ".zcode", "config.json") : null;
+  const projectCfgLoaded = projectConfigPath ? readJsonSafe(projectConfigPath) : { exists: false, data: null, error: null };
+  const projectDirs = Array.isArray(projectCfgLoaded.data?.plugins?.dirs) ? projectCfgLoaded.data.plugins.dirs : [];
+  const projectEnabledPlugins = projectCfgLoaded.data?.plugins?.enabledPlugins ?? {};
+
+  // 唯讀檢查舊 GUI marketplace 註冊表，僅用於偵測重複並存或未接管提示（絕不修改 cache）
+  const regPath = join(cliDir, "plugins", "installed_plugins.json");
+  const loadedReg = readJsonSafe(regPath);
+  const mktRows = loadedReg.exists && !loadedReg.error && Array.isArray(loadedReg.data?.plugins) ? loadedReg.data.plugins : [];
+
+  for (const pluginName of MANAGED_PLUGINS) {
+    const subject = `zcode:plugin:${pluginName}`;
+    const managed = entries.filter((e) => e.kind === "plugin" && e.name === pluginName);
+    const mktRow = mktRows.find((r) => r && r.name === pluginName);
+    const mktEnabled = Boolean(mktRow && (!mktRow.id || enabledPlugins[mktRow.id] !== false));
+
+    if (managed.length === 0) {
+      if (mktEnabled) {
+        checks.push({
+          severity: "WARN",
+          subject,
+          message: `${pluginName} 目前仍由 GUI marketplace 管理（${mktRow.id}），尚未切換為 siltloop 接管態；建議執行 siltloop install --harness zcode --only ${pluginName} 接管`,
+        });
+      } else {
+        checks.push({
+          severity: "WARN",
+          subject,
+          message: `尚未由 siltloop 接管安裝 ${pluginName}（請執行 siltloop install --harness zcode --only ${pluginName}）`,
+        });
+      }
+      continue;
+    }
+
+    for (const e of managed) {
+      const targetSubject = managed.length > 1 ? `${subject}:${e.scope ?? "user"}` : subject;
+      if (!existsSync(e.targetPath)) {
+        checks.push({
+          severity: "FAIL",
+          subject: targetSubject,
+          message: `siltloop 接管插件目錄缺失：${e.targetPath}（請執行 siltloop update --harness zcode --only ${pluginName}）`,
+        });
+        continue;
+      }
+
+      const manifestPath = join(e.targetPath, ".zcode-plugin", "plugin.json");
+      const loadedManifest = readJsonSafe(manifestPath);
+      if (!loadedManifest.exists || loadedManifest.error || loadedManifest.data?.name !== pluginName) {
+        checks.push({
+          severity: "FAIL",
+          subject: targetSubject,
+          message: `siltloop 接管插件清單無效或名稱不符：${manifestPath}`,
+        });
+        continue;
+      }
+
+      const hooksPath = join(e.targetPath, "hooks", "hooks.json");
+      const loadedHooks = readJsonSafe(hooksPath);
+      if (!loadedHooks.exists || loadedHooks.error || !loadedHooks.data?.hooks || typeof loadedHooks.data.hooks !== "object") {
+        checks.push({
+          severity: "FAIL",
+          subject: targetSubject,
+          message: `siltloop 接管插件 hooks/hooks.json 缺失或格式無效：${hooksPath}`,
+        });
+        continue;
+      }
+
+      const isProject = e.scope === "project";
+      const cfgPath = isProject && projectConfigPath ? projectConfigPath : join(cliDir, "config.json");
+      const dirs = isProject ? projectDirs : userDirs;
+      const registered = dirs.some((d) => typeof d === "string" && samePath(d, e.targetPath));
+      if (!registered) {
+        checks.push({
+          severity: "FAIL",
+          subject: targetSubject,
+          message: `siltloop 接管插件 ${pluginName} 未登記於 ${cfgPath} 的 plugins.dirs（請執行 siltloop update --harness zcode --only ${pluginName}）`,
+        });
+        continue;
+      }
+
+      const inlineId = `${pluginName}@inline`;
+      const effectiveEnabled = isProject ? { ...enabledPlugins, ...projectEnabledPlugins } : enabledPlugins;
+      if (effectiveEnabled[inlineId] === false) {
+        checks.push({
+          severity: "WARN",
+          subject: targetSubject,
+          message: `siltloop 接管插件 ${inlineId} 已安裝但在 config.json 中停用`,
+        });
+        continue;
+      }
+
+      const ver = loadedManifest.data.version ? `@${loadedManifest.data.version}` : "";
+      if (mktEnabled) {
+        checks.push({
+          severity: "WARN",
+          subject: targetSubject,
+          message: `siltloop 已接管 ${pluginName}${ver}（${e.targetPath}），但 GUI marketplace 註冊表仍有啟用中的同名舊版（${mktRow.id}），可能造成重複觸發 hook；建議於 ZCode 停用或卸載舊市場版`,
+        });
+        continue;
+      }
+
+      checks.push({
+        severity: "PASS",
+        subject: targetSubject,
+        message: `siltloop 接管態一致（${pluginName}${ver}，已登記於 plugins.dirs，不依賴 GUI marketplace）`,
+      });
+    }
+  }
+
+  return checks;
+}
+
 export const zcodeAdapter = {
   id: "zcode",
   displayName: "ZCode",
   tier: "tier1",
-  knownComponents: [...STANDARD_SKILLS.map((s) => s.name), ...SUBAGENT_NAMES],
+  knownComponents: [...MANAGED_PLUGINS, ...STANDARD_SKILLS.map((s) => s.name), ...SUBAGENT_NAMES],
   capabilities: {
     plugins: true,
     hookEvents: [
@@ -454,6 +611,7 @@ export const zcodeAdapter = {
       resolvedFrom,
       cliDir,
       pluginsDir: join(cliDir, "plugins"),
+      managedPluginsDir: join(selectedRoot, "plugins"),
       installedPluginsJson: join(cliDir, "plugins", "installed_plugins.json"),
       skillsDir: userSkillsPath,
       nativeSkillsDir: join(selectedRoot, "skills"),
@@ -461,6 +619,7 @@ export const zcodeAdapter = {
       configJson,
       ...(projectSkillsPath ? { projectSkillsDir: projectSkillsPath } : {}),
       ...(projectRoot ? { projectAgentsDir: join(projectRoot, ".zcode", "agents") } : {}),
+      ...(projectRoot ? { projectPluginsDir: join(projectRoot, ".zcode", "plugins") } : {}),
       probeTrace,
     };
   },
@@ -484,7 +643,39 @@ export const zcodeAdapter = {
 
     const actions = [];
 
-    // 1. Skills 同步（共享 .agents/skills 與 ~/.agents/skills，遵守 D-SK1 / D-SK4 / D-SK5）
+    // 1. N8 三插件接管安裝（~/.zcode/plugins/<name> 或 <projectRoot>/.zcode/plugins/<name>，並登記至 config.json plugins.dirs）
+    const managedPluginsBase =
+      scope === "project" ? join(projectRoot, ".zcode", "plugins") : detected.managedPluginsDir;
+    const targetConfigJson =
+      scope === "project" ? join(projectRoot, ".zcode", "config.json") : detected.configJson;
+    for (const pluginName of MANAGED_PLUGINS) {
+      if (!keep(pluginName)) continue;
+      const targetPath = join(managedPluginsBase, pluginName);
+      const built = buildZcodePluginFiles(repoRoot, pluginName, targetPath);
+      actions.push({
+        harness: "zcode",
+        scope,
+        kind: "plugin",
+        name: pluginName,
+        version: built.version,
+        mode: "copy",
+        targetPath,
+        sourceSha256: hashDirectory(built.sourceDir),
+        renderedSha256: hashFileMap(built.files),
+        files: built.files,
+        configPatches: [
+          {
+            type: "json-array-add",
+            filePath: targetConfigJson,
+            keyPath: "plugins.dirs",
+            value: targetPath,
+          },
+        ],
+        degraded: [],
+      });
+    }
+
+    // 2. Skills 同步（共享 .agents/skills 與 ~/.agents/skills，遵守 D-SK1 / D-SK4 / D-SK5）
     for (const s of STANDARD_SKILLS) {
       if (!keep(s.name)) continue;
       const act = planSkillAction({
@@ -559,12 +750,13 @@ export const zcodeAdapter = {
     });
     checks.push(...budgetRes.checks);
 
-    // 2. GUI marketplace 對帳（唯讀，不碰 cache）
+    // 2. N8 三插件接管態對帳（唯讀，不碰 plugins/cache/）
     checks.push(
-      ...reconcileZcodeMarketplace({
+      ...reconcileZcodePlugins({
         cliDir: det.cliDir,
         config: budgetRes.config,
-        repoRoot,
+        projectRoot,
+        entries,
       }),
     );
 

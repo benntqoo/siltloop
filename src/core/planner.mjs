@@ -3,6 +3,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, re
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { portableAgent } from "./agent-def.mjs";
+import { mergeJsonConfigSafe } from "./config-merge.mjs";
 import {
   atomicWriteFile,
   createDirLink,
@@ -39,6 +40,115 @@ export class ConflictError extends Error {
 
 const samePath = (a, b) =>
   process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
+
+function getByDotPath(obj, dotPath) {
+  const parts = String(dotPath).split(".").filter(Boolean);
+  let cur = obj;
+  for (const k of parts) {
+    if (!cur || typeof cur !== "object") return undefined;
+    cur = cur[k];
+  }
+  return cur;
+}
+
+function setByDotPath(obj, dotPath, value) {
+  const parts = String(dotPath).split(".").filter(Boolean);
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const k = parts[i];
+    if (!cur[k] || typeof cur[k] !== "object" || Array.isArray(cur[k])) cur[k] = {};
+    cur = cur[k];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
+function arrayValueEquals(a, b, matchPath = true) {
+  if (typeof a === "string" && typeof b === "string" && matchPath) return samePath(a, b);
+  return a === b;
+}
+
+function isConfigPatchApplied(patch) {
+  if (!patch || patch.type !== "json-array-add") return true;
+  if (!existsSync(patch.filePath)) return false;
+  try {
+    const data = JSON.parse(readFileSync(patch.filePath, "utf-8"));
+    const arr = getByDotPath(data, patch.keyPath);
+    if (!Array.isArray(arr)) return false;
+    return arr.some((item) => arrayValueEquals(item, patch.value, patch.matchPath !== false));
+  } catch {
+    return false;
+  }
+}
+
+function applyConfigPatches(patches, { dryRun = false } = {}) {
+  const applied = [];
+  for (const patch of patches ?? []) {
+    if (patch.type !== "json-array-add") {
+      throw new Error(`不支援的 configPatch 類型：${patch.type}`);
+    }
+    if (!dryRun && isConfigPatchApplied(patch)) {
+      applied.push(patch);
+      continue;
+    }
+    mergeJsonConfigSafe({
+      filePath: patch.filePath,
+      allowedPaths: [patch.keyPath],
+      dryRun,
+      apply: (cfg) => {
+        const cur = getByDotPath(cfg, patch.keyPath);
+        const list = Array.isArray(cur) ? [...cur] : [];
+        if (!list.some((item) => arrayValueEquals(item, patch.value, patch.matchPath !== false))) {
+          list.push(patch.value);
+        }
+        setByDotPath(cfg, patch.keyPath, list);
+        return cfg;
+      },
+      validate: (next) => {
+        const arr = getByDotPath(next, patch.keyPath);
+        if (!Array.isArray(arr) || !arr.some((item) => arrayValueEquals(item, patch.value, patch.matchPath !== false))) {
+          throw new Error(`configPatch 驗證失敗：${patch.keyPath} 缺少 ${patch.value}`);
+        }
+      },
+    });
+    applied.push(patch);
+  }
+  return applied;
+}
+
+function revertConfigPatches(patches, remainingEntries) {
+  for (const patch of patches ?? []) {
+    if (patch.type !== "json-array-add") continue;
+    const stillReferenced = (remainingEntries ?? []).some((other) =>
+      (other.configPatches ?? []).some(
+        (p) =>
+          p.type === "json-array-add" &&
+          samePath(p.filePath, patch.filePath) &&
+          p.keyPath === patch.keyPath &&
+          arrayValueEquals(p.value, patch.value, patch.matchPath !== false),
+      ),
+    );
+    if (stillReferenced) continue;
+    if (!existsSync(patch.filePath)) continue;
+    if (!isConfigPatchApplied(patch)) continue;
+    mergeJsonConfigSafe({
+      filePath: patch.filePath,
+      allowedPaths: [patch.keyPath],
+      apply: (cfg) => {
+        const cur = getByDotPath(cfg, patch.keyPath);
+        if (!Array.isArray(cur)) return cfg;
+        const filtered = cur.filter((item) => !arrayValueEquals(item, patch.value, patch.matchPath !== false));
+        setByDotPath(cfg, patch.keyPath, filtered);
+        return cfg;
+      },
+      validate: (next) => {
+        const arr = getByDotPath(next, patch.keyPath);
+        if (!Array.isArray(arr)) {
+          throw new Error(`configPatch 回退驗證失敗：${patch.keyPath} 不是陣列`);
+        }
+      },
+    });
+  }
+}
 
 /** 依 adapter.capabilities 決定技能根目錄（projectSkillsDir / userSkillsDir），保留 configRoot 顯式覆寫。 */
 export function resolveSkillTargetDir({
@@ -167,6 +277,9 @@ function wrapLockFailure(err, hostRunning, phase = "熱更新") {
 
 function isInstallDrifted(prev) {
   if (!prev) return false;
+  if (Array.isArray(prev.configPatches) && prev.configPatches.some((p) => !isConfigPatchApplied(p))) {
+    return true;
+  }
   if (prev.mode === "junction") {
     if (!isLink(prev.targetPath)) return true;
     const resolved = resolveLinkTarget(prev.targetPath);
@@ -281,11 +394,13 @@ export function executeActions(
         prev.targetType === "file" && prev.portableSha256 && act.portableSha256
           ? prev.portableSha256 === act.portableSha256
           : prev.renderedSha256 === act.renderedSha256;
+      const patchesMatch = JSON.stringify(prev.configPatches ?? []) === JSON.stringify(act.configPatches ?? []);
       if (
         !force &&
         prev.mode === act.mode &&
         prev.sourceSha256 === act.sourceSha256 &&
         renderedMatch &&
+        patchesMatch &&
         !drifted
       ) {
         prepared.push({ act, id, prev, isShared: false, skipStatus: "unchanged", skipReason: "源、渲染與安裝態雜湊皆已對齊" });
@@ -324,6 +439,9 @@ export function executeActions(
     }
     if (act.mode === "junction" && prev && prev.mode === "copy" && hasUnownedFiles(act.targetPath, prev.ownedFiles) && !force) {
       throw new ConflictError(`目標目錄含未登記檔案，無法從 copy 切換為 junction（請先移走或加 --force）：${act.targetPath}`);
+    }
+    if (Array.isArray(act.configPatches) && act.configPatches.length > 0) {
+      applyConfigPatches(act.configPatches, { dryRun: true });
     }
     batchTargets.set(normTarget, {
       harness: act.harness,
@@ -544,6 +662,7 @@ export function executeActions(
       }
     }
 
+    const appliedPatches = applyConfigPatches(act.configPatches ?? [], { dryRun: false });
     const entry = {
       id,
       harness: act.harness,
@@ -557,7 +676,7 @@ export function executeActions(
       renderedSha256,
       ownedFiles,
       ownedLinks: [],
-      configPatches: [],
+      configPatches: appliedPatches,
       degraded: act.degraded ?? [],
       installedAt: prev?.installedAt ?? new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -652,6 +771,15 @@ export function executeUninstall({
         } else {
           removed = removeOwnedFiles(e.targetPath, e.ownedFiles ?? []);
         }
+      } catch (err) {
+        if (isLockError(err)) throw wrapLockFailure(err, hostRunning, "卸載");
+        throw err;
+      }
+    }
+    const remainingEntries = lock.entries.filter((other) => other.id !== e.id);
+    if (Array.isArray(e.configPatches) && e.configPatches.length > 0) {
+      try {
+        revertConfigPatches(e.configPatches, remainingEntries);
       } catch (err) {
         if (isLockError(err)) throw wrapLockFailure(err, hostRunning, "卸載");
         throw err;
